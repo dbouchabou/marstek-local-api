@@ -40,8 +40,14 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
   un relevé complet aussitôt après.
 - Sauvegarde des compteurs : au plus une écriture par minute, jamais repoussée par les publications
   (avant : après chaque cycle commun).
-- Diagnostics : cadence réelle mesurée par batterie de début à début des relevés de son horloge ;
-  la fraîcheur des valeurs suit la période de chaque batterie.
+- Diagnostics : cadence réelle mesurée par batterie de début à début des relevés de son horloge (pour
+  les diagnostics seulement). La fraîcheur des valeurs et la joignabilité se calculent sur
+  `scan_interval`, l'horloge étant à cadence fixe : avant, la durée réelle du cycle, qui restait gonflée
+  ~20 min après une coupure (une 2ᵉ coupure n'était vue qu'au bout de 16 min au lieu de 6).
+- Une réponse à `ES.SetMode` (acceptée, refusée ou tardive) rend la batterie joignable tout de suite.
+- Registre des appareils : API de Home Assistant 2026.12 (`config_entry_id`,
+  `async_get_device_by_identifier`) avec repli pour 2026.2 ; plus d'appel déprécié (supprimés en 2027).
+  Tests passés sur Home Assistant 2026.2.3 (Python 3.13) et 2026.12.2 (Python 3.14).
 - `homeassistant.update_entity` sur une entité de batterie relève cette batterie (disjoncteur respecté,
   jamais deux relevés simultanés) et ne notifie rien si un relevé est déjà en cours.
 - `request_data_sync` avec `device_id` d'une batterie ne relève que cette batterie (l'appareil
@@ -60,6 +66,10 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
   secondes). Comme l'essai de reprise a lieu toutes les 60 s et les relevés toutes les 120 s, chaque
   relevé sert d'essai : une batterie muette coûte une fenêtre `ES.GetStatus` de 6 s (3 trames) par
   relevé. Seuil inchangé : cette charge est faible et la batterie est revue dès sa première réponse.
+  Avec S.I.M.B.A qui commande chaque minute, ce sont en pratique ses commandes (3 trames en 12 s en
+  mode dégradé) qui servent d'essai de reprise : chacune rouvre la fenêtre de 60 s, les relevés de
+  l'horloge tombent dedans et sont sautés (0 `ES.GetStatus` en 32 min de coupure simulée). La batterie
+  est revue dès qu'elle répond à une commande (joignable aussitôt) ou à un relevé.
 
 ### Modifié (fonction B — réémission rapide)
 - Dans une fenêtre d'attente, la même trame (même identifiant de message) est réémise toutes les 2 s
@@ -88,8 +98,11 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
 - Diagnostics : `total_attempts`, `*_request_total` et `*_success_rate` comptent désormais des
   fenêtres d'attente (une commande = 1 fenêtre, 2 pour `ES.SetMode`) et non plus des envois : ils ne
   sont pas comparables à ceux du lot 1. Les envois répétés sont dans `total_resends` / `*_resend_total`.
-- L'écart minimal de 2 s entre deux trames concerne le client de chaque batterie de l'intégration ;
+- L'écart minimal de 2 s entre deux trames concerne les clients des batteries de l'intégration, y
+  compris au rechargement (dernière trame mémorisée par adresse, le nouveau client attend l'ancien) ;
   la découverte et la validation du formulaire de configuration utilisent leur propre client.
+- Une commande en cours pendant un rechargement ou un arrêt reçoit une erreur distincte (« the Marstek
+  integration is reloading or stopping … not sent or not confirmed ») au lieu de « did not answer ».
 
 ### Modifié (fonction C — mode lu à chaque relevé)
 - `ES.GetMode` est lu à chaque relevé pour les batteries de firmware ≥ 150
@@ -99,7 +112,9 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
 - Un retour spontané en Auto (application, cloud, firmware) est vu au relevé suivant (≤ 2 min au lieu de
   ≤ 10 min) si la batterie est encore en Auto à ce moment, avec l'événement
   `marstek_local_api_mode_changed` et la ligne « Mode change not commanded » ; avec un contrôleur qui
-  renvoie Passif chaque minute, un épisode plus court peut passer entre deux relevés.
+  renvoie Passif chaque minute, un épisode plus court peut passer entre deux relevés. Avec S.I.M.B.A
+  qui renvoie Passif chaque minute à phase fixe, la probabilité de voir un retour spontané en Auto est
+  faible (≈ décalage entre sa commande et le relevé / 120 s ; ~4 % dans la simulation).
 - Un mode commandé reste attribué à Home Assistant à la première lecture qui suit la commande, même
   au-delà de 120 s (relevé abandonné, relecture sautée) : plus de faux « non commandé ».
 - Option `poll_mode` désactivée : plus aucune relecture du mode, ni après une commande, ni après une
