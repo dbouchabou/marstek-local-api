@@ -175,3 +175,51 @@ async def test_multi_slot_services_read_back_once(hass, services):
     api.set_result = False
     with pytest.raises(HomeAssistantError, match=r"slots: \[0, 1"):
         await _call(hass, "clear_manual_schedules", {})
+
+
+# ---- limits per model (point 9) ---------------------------------------------
+
+def test_capability_limits():
+    from custom_components.marstek_local_api.device_capabilities import (
+        max_power_w,
+        schedule_slot_count,
+    )
+    assert max_power_w("VenusE 3.0") == 2500 and schedule_slot_count("VenusE 3.0") == 10
+    assert max_power_w("VenusE mini") == 800 and schedule_slot_count("VenusE mini") == 6
+    assert max_power_w("VenusA") == 1500 and max_power_w("VenusD 3.0") == 2200
+    assert max_power_w("Unknown") == 2500
+
+
+@pytest.mark.parametrize("power", [2501, -2600])
+async def test_power_beyond_venus_e_limit_refused(hass, services, power):
+    api, device = services
+    with pytest.raises(HomeAssistantError, match="2500 W limit"):
+        await _call(hass, "set_passive_mode", {"power": power, "duration": 60})
+    with pytest.raises(HomeAssistantError, match="2500 W limit"):
+        await _call(hass, "set_manual_schedule", {
+            "time_num": 0, "start_time": "08:00", "end_time": "09:00", "power": power,
+        })
+    assert api.set_calls == []
+    await _call(hass, "set_passive_mode", {"power": -2500, "duration": 60})
+    assert len(api.set_calls) == 1
+
+
+async def test_slot_beyond_venus_e_limit_refused(hass, services):
+    api, device = services
+    config = svc._manual_config(10, "08:00", "09:00", 127, 0, 1)
+    with pytest.raises(HomeAssistantError, match="slots 0 to 9"):
+        svc._check_limits(device, config)
+    svc._check_limits(device, svc._manual_config(9, "08:00", "09:00", 127, 0, 1))
+
+
+async def test_venus_e_mini_limits(hass, services):
+    api, device = services
+    device.device_model = "VenusE mini"
+    with pytest.raises(HomeAssistantError, match="slots 0 to 5"):
+        await _call(hass, "set_manual_schedules", {"schedules": [
+            {"time_num": 0, "start_time": "08:00", "end_time": "16:00", "power": -800},
+            {"time_num": 6, "start_time": "18:00", "end_time": "22:00", "power": 800},
+        ]})
+    assert api.set_calls == []  # nothing written when one schedule is invalid
+    await _call(hass, "clear_manual_schedules", {})
+    assert [c["manual_cfg"]["time_num"] for c in api.set_calls] == list(range(6))

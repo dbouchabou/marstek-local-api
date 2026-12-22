@@ -25,6 +25,7 @@ from .const import (
     WEEKDAY_MAP,
 )
 from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
+from .device_capabilities import max_power_w, schedule_slot_count
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -193,6 +194,25 @@ def _schedule_config(schedule: dict) -> dict:
     )
 
 
+def _check_limits(device_coordinator: MarstekDataUpdateCoordinator, config: dict) -> None:
+    """Refuse a power or a schedule slot the battery model does not support."""
+    model = device_coordinator.device_model
+    cfg = config.get("manual_cfg") or config.get("passive_cfg") or {}
+    power = cfg.get("power") or 0
+    limit = max_power_w(model)
+    if abs(power) > limit:
+        raise HomeAssistantError(
+            f"Power {power} W is beyond the {limit} W limit of {model or 'this battery'}"
+        )
+    slot = cfg.get("time_num")
+    slots = schedule_slot_count(model)
+    if slot is not None and not 0 <= slot < slots:
+        raise HomeAssistantError(
+            f"Schedule slot {slot} does not exist on {model or 'this battery'} "
+            f"(slots 0 to {slots - 1})"
+        )
+
+
 async def _async_write_slots(
     device_coordinator: MarstekDataUpdateCoordinator,
     configs: list[dict],
@@ -277,12 +297,16 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     async def _async_set_manual_schedule(call: ServiceCall) -> None:
         """Set a single manual mode schedule."""
         device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
-        await device_coordinator.async_set_mode(_schedule_config(call.data))
+        config = _schedule_config(call.data)
+        _check_limits(device_coordinator, config)
+        await device_coordinator.async_set_mode(config)
 
     async def _async_set_manual_schedules(call: ServiceCall) -> None:
         """Set multiple manual mode schedules at once."""
         device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
         configs = [_schedule_config(schedule) for schedule in call.data["schedules"]]
+        for config in configs:  # all checked before the first write
+            _check_limits(device_coordinator, config)
         _LOGGER.info("Setting %d manual schedules for %s", len(configs), device_coordinator.name)
         await _async_write_slots(device_coordinator, configs, "set schedules for")
 
@@ -292,7 +316,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         _LOGGER.info("Clearing all manual schedules for %s", device_coordinator.name)
         configs = [
             _manual_config(slot, "00:00", "00:00", 0, 0, 0)
-            for slot in range(MAX_SCHEDULE_SLOTS)
+            for slot in range(schedule_slot_count(device_coordinator.device_model))
         ]
         await _async_write_slots(device_coordinator, configs, "clear schedules for")
 
@@ -320,12 +344,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     async def _async_set_passive_mode(call: ServiceCall) -> None:
         """Set passive mode with specified power and duration."""
         device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
-        await device_coordinator.async_set_mode(
-            {
-                "mode": MODE_PASSIVE,
-                "passive_cfg": {"power": call.data["power"], "cd_time": call.data["duration"]},
-            }
-        )
+        config = {
+            "mode": MODE_PASSIVE,
+            "passive_cfg": {"power": call.data["power"], "cd_time": call.data["duration"]},
+        }
+        _check_limits(device_coordinator, config)
+        await device_coordinator.async_set_mode(config)
 
     hass.services.async_register(
         DOMAIN,

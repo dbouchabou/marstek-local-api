@@ -15,7 +15,7 @@ request_data_sync:
 
 set_manual_schedule:
   name: Set Manual Schedule
-  description: Configure a single manual mode time schedule slot for the selected battery.
+  description: Configure a single manual mode time schedule slot for the selected battery. Writing a slot switches the battery to Manual mode.
   fields:
     device_id:
       name: Battery
@@ -26,7 +26,7 @@ set_manual_schedule:
           integration: marstek_local_api
     time_num:
       name: Schedule Slot
-      description: Schedule slot number (0-9). Each slot is an independent schedule.
+      description: Schedule slot number (0-9, 0-5 on Venus E mini). Each slot is an independent schedule.
       required: true
       example: 0
       selector:
@@ -73,13 +73,13 @@ set_manual_schedule:
               value: sun
     power:
       name: Power Limit
-      description: Power limit in watts. Use negative values for charging (e.g., -2000 = 2000W charge limit) and positive values for discharging (e.g., 800 = 800W discharge limit). Use 0 for no limit.
+      description: Power limit in watts. Use negative values for charging (e.g., -2000 = 2000W charge limit) and positive values for discharging (e.g., 800 = 800W discharge limit). Use 0 for no limit. Refused beyond the model limit (Venus C/E 2500 W, Venus D 2200 W, Venus A 1500 W, Venus E mini 800 W).
       default: 0
       example: -2000
       selector:
         number:
-          min: -10000
-          max: 10000
+          min: -2500
+          max: 2500
           step: 100
           unit_of_measurement: W
     enabled:
@@ -91,7 +91,7 @@ set_manual_schedule:
 
 set_manual_schedules:
   name: Set Multiple Manual Schedules
-  description: Configure manual mode schedules using YAML for the selected battery.
+  description: Configure manual mode schedules using YAML for the selected battery. Writing a slot switches the battery to Manual mode. Every schedule is checked against the model limits before the first one is written.
   fields:
     device_id:
       name: Battery
@@ -102,7 +102,7 @@ set_manual_schedules:
           integration: marstek_local_api
     schedules:
       name: Schedules
-      description: List of schedules to configure (YAML list). Each item must include time_num, start_time, end_time, and optionally days, power, and enabled. Power uses negative values for charging and positive values for discharging.
+      description: List of schedules to configure (YAML list). Each item must include time_num, start_time, end_time, and optionally days, power, and enabled. Power uses negative values for charging and positive values for discharging, within the model limit (Venus C/E 2500 W, Venus D 2200 W, Venus A 1500 W, Venus E mini 800 W); time_num goes from 0 to 9 (0 to 5 on Venus E mini).
       required: true
       example: |
         # Slot 0 - weekday charge window
@@ -124,7 +124,7 @@ set_manual_schedules:
 
 clear_manual_schedules:
   name: Clear Manual Schedules
-  description: Remove all configured manual mode schedules by disabling all 10 schedule slots on the selected battery.
+  description: Remove all configured manual mode schedules by disabling every schedule slot (10, or 6 on Venus E mini) on the selected battery. Writing the slots switches the battery to Manual mode.
   fields:
     device_id:
       name: Battery
@@ -147,13 +147,13 @@ set_passive_mode:
           integration: marstek_local_api
     power:
       name: Power
-      description: Power in watts. Negative values = charging (e.g., -2000 = charge at 2000W), positive values = discharging (e.g., 1500 = discharge at 1500W).
+      description: Power in watts. Negative values = charging (e.g., -2000 = charge at 2000W), positive values = discharging (e.g., 1500 = discharge at 1500W). Refused beyond the model limit (Venus C/E 2500 W, Venus D 2200 W, Venus A 1500 W, Venus E mini 800 W).
       required: true
       example: -2000
       selector:
         number:
-          min: -10000
-          max: 10000
+          min: -2500
+          max: 2500
           step: 100
           unit_of_measurement: W
     duration:

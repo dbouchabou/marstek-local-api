@@ -39,14 +39,15 @@ _DEFAULT_CAPABILITIES: dict[str, Any] = {
     "em": True,
     "modes": _MODES,
     "schedule_slots": 10,
+    "max_power_w": 2500,  # charge/discharge power limit, watts
 }
 
 _CAPABILITIES: dict[str, dict[str, Any]] = {
-    "VenusA": {**_DEFAULT_CAPABILITIES, "pv": True},
+    "VenusA": {**_DEFAULT_CAPABILITIES, "pv": True, "max_power_w": 1500},
     "VenusC": dict(_DEFAULT_CAPABILITIES),
-    "VenusD": {**_DEFAULT_CAPABILITIES, "pv": True},
+    "VenusD": {**_DEFAULT_CAPABILITIES, "pv": True, "max_power_w": 2200},
     "VenusE": dict(_DEFAULT_CAPABILITIES),
-    "VenusE mini": dict(_DEFAULT_CAPABILITIES),
+    "VenusE mini": {**_DEFAULT_CAPABILITIES, "schedule_slots": 6, "max_power_w": 800},
 }
 
 
@@ -79,3 +80,8 @@ def supported_modes(device_model: str) -> tuple[str, ...]:
 def schedule_slot_count(device_model: str) -> int:
     """Return the number of manual schedule slots supported by this device."""
     return int(get_capabilities(device_model).get("schedule_slots", 10))
+
+
+def max_power_w(device_model: str) -> int:
+    """Return the charge/discharge power limit of this device, in watts."""
+    return int(get_capabilities(device_model)["max_power_w"])
