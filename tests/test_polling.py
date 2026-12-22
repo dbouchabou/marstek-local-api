@@ -153,3 +153,40 @@ async def test_sync_requested_during_a_poll_applies_to_the_next(hass):
     _age(c, 120)
     await run(c)
     assert api.calls == ["es", "bat", "em", "mode", "device"]
+
+
+async def test_sync_during_a_poll_completes_that_poll(hass):
+    """request_data_sync while a poll waits: the rest of it reads everything,
+    and the next poll is full too."""
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    _age(c, 120)
+    api.calls.clear()
+    gate = api.gates["es"] = asyncio.Event()
+    poll = asyncio.create_task(c.async_poll())
+    await asyncio.sleep(0)
+    c.force_full_poll()  # request_data_sync during the poll
+    gate.set()
+    await poll
+    full = ["es", "bat", "em", "mode", "device"]
+    assert api.calls == full  # em, mode, device read in the running poll
+    api.calls.clear()
+    _age(c, 120)
+    await run(c)
+    assert api.calls == full
+
+
+async def test_refresh_skipped_during_a_poll_publishes_nothing(hass):
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    published = []
+    c.set_publisher(lambda: published.append(1))
+    gate = api.gates["es"] = asyncio.Event()
+    poll = asyncio.create_task(c.async_poll())
+    await asyncio.sleep(0)
+    await c._async_update_data()  # update_entity during the poll: skipped
+    assert published == []
+    gate.set()
+    await poll

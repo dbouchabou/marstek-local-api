@@ -558,7 +558,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         postpone ES.GetMode, or a controller commanding every minute would
         hide a battery leaving the commanded mode by itself.
         """
-        if self._full_poll:
+        if self._full_poll or self._force_full_poll:
             return True
         last = self.category_last_read.get(category)
         if last is None:
@@ -567,7 +567,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         return now - last >= nominal - self.scan_interval / 2
 
     def force_full_poll(self) -> None:
-        """Make every category due at the next refresh (explicit sync request)."""
+        """Every category due: in the running poll and the next one (sync request)."""
         self._force_full_poll = True
 
     # ---- category users --------------------------------------------------
@@ -922,8 +922,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         its aggregates from the new values. Listeners of this battery are
         notified by DataUpdateCoordinator with the returned data.
         """
-        await self.async_poll()
-        if self._publisher is not None:
+        if await self.async_poll() and self._publisher is not None:
             self._publisher()
         return self.data
 
@@ -944,7 +943,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             _LOGGER.debug("%s: poll already running, not started again", self.name)
             return False
         async with self._poll_lock:
-            # A sync requested during this poll applies to the next one.
+            # A sync requested during this poll applies to what remains of it
+            # (_category_due) and to the next one (flag left set).
             self._full_poll, self._force_full_poll = self._force_full_poll, False
             try:
                 self.data = await self._poll()
