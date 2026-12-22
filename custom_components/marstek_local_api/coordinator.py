@@ -911,8 +911,11 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         and ES.GetMode must stay rare (resets reported on Venus V148). A
         Passive command repeated every minute then costs no read; the
         periodic poll, scheduled on real reads, still shows a battery that
-        left the mode by itself.
+        left the mode by itself. Never with the poll_mode option off: the
+        mode is then never read.
         """
+        if not self.poll_mode:
+            return
         if commanded_mode is not None and commanded_mode == self._last_read_mode:
             _LOGGER.debug(
                 "%s: no read-back, mode %s already read", self.name, commanded_mode,
@@ -967,6 +970,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     @callback
     def _on_late_set_mode(self) -> None:
         """Read the mode back after a late answer to ES.SetMode (not once stopped)."""
+        if not self.poll_mode:
+            return
         self._async_spawn(self.async_poll_mode(), "read-back after a late answer")
 
     @callback

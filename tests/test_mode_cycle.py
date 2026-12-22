@@ -188,3 +188,13 @@ async def test_command_seen_late_after_an_abandoned_poll_is_still_commanded(hass
     assert events[0].data["seconds_since_command"] > 120
     assert "not commanded" not in caplog.text
     await c.async_stop()
+
+
+async def test_poll_mode_off_no_read_back_at_all(hass):
+    api, c = _battery(hass, 151, {"poll_mode": False})
+    await run(c)
+    api.calls.clear()
+    await c.async_set_mode(PASSIVE)  # mode differs from any read: would read back
+    api.on_late_set_mode()  # late answer to an earlier SetMode
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert api.calls == []
