@@ -129,3 +129,18 @@ async def test_late_answer_to_set_mode_is_a_commanded_change(hass, setup):
     await hass.async_block_till_done(wait_background_tasks=True)
     assert [(e.data["to_mode"], e.data["commanded"], e.data["last_command_mode"])
             for e in events] == [("Passive", True, "Passive")]
+
+
+async def test_unconfirmed_command_too_old_is_not_commanded(hass, setup):
+    """Auto commanded, ES.GetMode silent for 2 h, then Auto read: not this command."""
+    api, c, events = setup
+    api.values["mode"] = {"mode": "Passive"}
+    await _read_mode(hass, c)
+    events.clear()
+    await c.async_set_mode({"mode": "Auto", "auto_cfg": {"enable": 1}}, read_back=False)
+    api.values["mode"] = None  # ES.GetMode silent
+    await _read_mode(hass, c)
+    c._last_command["monotonic"] -= 7200
+    api.values["mode"] = {"mode": "Auto"}
+    await _read_mode(hass, c)
+    assert [(e.data["to_mode"], e.data["commanded"]) for e in events] == [("Auto", False)]

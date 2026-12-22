@@ -569,11 +569,15 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         return TIER_MULTIPLIERS[tier] * self.poll_period
 
     @staticmethod
-    def _recent(stamp: float | None, period: float) -> bool:
-        """True while ``stamp`` is younger than STALENESS_MISSED_POLLS + 0.5 periods."""
+    def _horizon(period: float) -> float:
+        """Age at which a value is stale: STALENESS_MISSED_POLLS + 0.5 periods."""
+        return (STALENESS_MISSED_POLLS + 0.5) * period
+
+    def _recent(self, stamp: float | None, period: float) -> bool:
+        """True while ``stamp`` is younger than the staleness horizon of ``period``."""
         if stamp is None:
             return False
-        return time.time() - stamp < (STALENESS_MISSED_POLLS + 0.5) * period
+        return time.time() - stamp < self._horizon(period)
 
     def _category_due(self, category: str, now: float) -> bool:
         """True when a category must be read in this poll.
@@ -889,9 +893,14 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         since = None if command is None else round(time.monotonic() - command["monotonic"], 1)
         # Commanded: the mode of the last accepted command, seen within the
         # window, or at the first read since that command (polls abandoned
-        # or a read-back skipped may push that read past the window).
+        # or a read-back skipped may push that read past the window) as long
+        # as that read is not later than the mode's staleness horizon.
         commanded = command is not None and command["mode"] == mode and (
-            since < MODE_COMMAND_WINDOW or self._mode_unconfirmed
+            since < MODE_COMMAND_WINDOW
+            or (
+                self._mode_unconfirmed
+                and since < self._horizon(self._tier_period(CATEGORY_TIERS["mode"]))
+            )
         )
         passive_expired = (
             command is not None
