@@ -3,10 +3,10 @@
 The UDP client is replaced by the fake API: no socket is opened.
 """
 from homeassistant.const import EntityCategory
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.marstek_local_api.const import DOMAIN
-from fakes import FakeClient, setup_entry
+from fakes import FakeClient, device_id_of, setup_entry
 
 DEVICES = [
     {"host": "192.0.2.1", "port": 30000, "ble_mac": "aa0000000001", "device": "VenusE 3.0", "firmware": 151},
@@ -46,7 +46,7 @@ async def test_multi_device_entry_setup(full_hass):
     assert [e.data["commanded"] for e in events] == [True]
 
     # Services resolve the battery from the real device registry.
-    device_id = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "aa0000000002")}).id
+    device_id = device_id_of(hass, "aa0000000002")
     await hass.services.async_call(
         DOMAIN, "set_passive_mode", {"device_id": device_id, "power": -1000, "duration": 300},
         blocking=True,

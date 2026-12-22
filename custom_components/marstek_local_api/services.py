@@ -26,6 +26,7 @@ from .const import (
 )
 from .coordinator import MarstekConfigEntry, MarstekDataUpdateCoordinator, loaded_entries
 from .device_capabilities import max_power_w, schedule_slot_count
+from .ha_compat import device_config_entry_ids
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -98,11 +99,12 @@ def _device_entries(
     device_entry = dr.async_get(hass).async_get(device_id)
     if not device_entry:
         raise HomeAssistantError(f"Unknown device_id: {device_id}")
-    if not device_entry.config_entries:
+    entry_ids = device_config_entry_ids(device_entry)
+    if not entry_ids:
         raise HomeAssistantError(
             f"Device {device_id} is not associated with any Marstek config entry"
         )
-    loaded = [entries[e] for e in device_entry.config_entries if e in entries]
+    loaded = [entries[e] for e in entry_ids if e in entries]
     if not loaded:
         raise HomeAssistantError(
             f"Device {device_id} is not part of an active Marstek config entry"

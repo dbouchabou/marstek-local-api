@@ -352,6 +352,19 @@ async def run(c):
     return await c._async_update_data()
 
 
+def device_id_of(hass, identifier: str) -> str:
+    """Id of the Home Assistant device (DOMAIN, identifier), 2026.2 and 2026.12 alike."""
+    from homeassistant.helpers import device_registry as dr
+
+    from custom_components.marstek_local_api.ha_compat import device_by_identifier
+
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        device = device_by_identifier(dr.async_get(hass), identifier, entry.entry_id)
+        if device is not None:
+            return device.id
+    raise KeyError(identifier)
+
+
 async def setup_entry(
     hass, data, options=None, unique_id="marstek-test",
     state=config_entries.ConfigEntryState.LOADED, wait=True,

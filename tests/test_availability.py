@@ -3,7 +3,7 @@ from homeassistant.helpers import entity_registry as er
 
 from custom_components.marstek_local_api.const import DOMAIN
 import fakes
-from fakes import FakeClient, setup_entry
+from fakes import FakeClient, device_id_of, setup_entry
 
 ONE = {"devices": [
     {"host": "192.0.2.1", "port": 30000, "ble_mac": "bc2a33000001",
@@ -76,14 +76,13 @@ async def test_binary_sensor_unknown_when_its_category_is_stale(full_hass, clock
 
 
 async def test_services_not_blocked_by_unreachability(full_hass, clock):
-    from homeassistant.helpers import device_registry as dr
 
     hass = full_hass
     await setup_entry(hass, ONE)
     api = FakeClient.instances[0]
     _silent(api)
     await clock.advance(360)
-    device_id = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "bc2a33000001")}).id
+    device_id = device_id_of(hass, "bc2a33000001")
     await hass.services.async_call(
         DOMAIN, "set_passive_mode", {"device_id": device_id, "power": 500, "duration": 60},
         blocking=True,
@@ -224,12 +223,11 @@ async def test_reachable_silent_at_start_off_once_late(full_hass, clock):
 async def test_reachable_writes_no_state_while_reachable(full_hass, clock):
     """An hour of polls and of a Passive command every minute (S.I.M.B.A):
     no state_changed on Reachable."""
-    from homeassistant.helpers import device_registry as dr
 
     hass = full_hass
     await setup_entry(hass, ONE)
     entity_id = _state(hass, "binary_sensor", "bc2a33000001_reachable").entity_id
-    device_id = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "bc2a33000001")}).id
+    device_id = device_id_of(hass, "bc2a33000001")
     changes = []
     hass.bus.async_listen(
         "state_changed",

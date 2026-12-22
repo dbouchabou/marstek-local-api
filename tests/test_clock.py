@@ -5,7 +5,7 @@ import logging
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.marstek_local_api.const import DOMAIN
-from fakes import FakeApi, FakeClient, make, make_system, run, setup_entry
+from fakes import FakeApi, FakeClient, device_id_of, make, make_system, run, setup_entry
 
 THREE = {"devices": [
     {"host": f"192.0.2.{i}", "port": 30000, "wifi_mac": f"60cf8400000{i}",
@@ -196,21 +196,17 @@ async def test_nothing_runs_after_unload(full_hass, clock):
 
 
 async def test_request_sync_of_one_battery_polls_only_that_one(full_hass, clock):
-    from homeassistant.helpers import device_registry as dr
 
     hass = full_hass
     await setup_entry(hass, THREE)
     for api in FakeClient.instances:
         api.calls.clear()
-    registry = dr.async_get(hass)
-    battery_2 = registry.async_get_device(identifiers={(DOMAIN, "bc2a33000002")}).id
+    battery_2 = device_id_of(hass, "bc2a33000002")
     await hass.services.async_call(
         DOMAIN, "request_data_sync", {"device_id": battery_2}, blocking=True
     )
     assert [bool(api.calls) for api in FakeClient.instances] == [False, True, False]
     # The system device still means every battery of its entry.
-    system = registry.async_get_device(
-        identifiers={(DOMAIN, "system_bc2a33000001_bc2a33000002_bc2a33000003")}
-    ).id
+    system = device_id_of(hass, "system_bc2a33000001_bc2a33000002_bc2a33000003")
     await hass.services.async_call(DOMAIN, "request_data_sync", {"device_id": system}, blocking=True)
     assert all(api.calls for api in FakeClient.instances)

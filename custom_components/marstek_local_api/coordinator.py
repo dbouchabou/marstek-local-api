@@ -52,6 +52,7 @@ from .const import (
     UPDATE_INTERVAL_SLOW,
 )
 from .device_capabilities import device_supports
+from .ha_compat import device_by_identifier
 from .sanitize import (
     ES_COUNTERS,
     PayloadSanitizer,
@@ -765,7 +766,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         device_id = self.device_id
         if device_id:
             registry = dr.async_get(self.hass)
-            device = registry.async_get_device(identifiers={(DOMAIN, device_id)})
+            device = device_by_identifier(
+                registry, device_id, self.config_entry.entry_id if self.config_entry else None,
+            )
             if device:
                 registry.async_update_device(
                     device.id, sw_version=str(self.firmware_version), model=self.device_model,

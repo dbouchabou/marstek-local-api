@@ -11,7 +11,7 @@ from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api.const import DOMAIN
 from custom_components.marstek_local_api.diagnostics import async_get_config_entry_diagnostics
 import fakes
-from fakes import FakeClient, setup_entry
+from fakes import FakeClient, device_id_of, setup_entry
 
 SINGLE = {"host": "192.0.2.10", "port": 30000, "wifi_mac": "60cf84000010",
           "ble_mac": "bc2a33000010", "device": "VenusE 3.0", "firmware": 151}
@@ -27,7 +27,7 @@ def _entity_id(hass, platform, unique_id):
 
 
 def _device_id(hass, identifier):
-    return dr.async_get(hass).async_get_device(identifiers={(DOMAIN, identifier)}).id
+    return device_id_of(hass, identifier)
 
 
 async def test_one_battery_entry_is_a_list_of_one(full_hass):
@@ -235,3 +235,19 @@ async def test_one_battery_counters_survive_a_restart(full_hass, monkeypatch):
     await hass.async_block_till_done(wait_background_tasks=True)
     assert FakeClient.instances[-1].values["es"]["total_grid_input_energy"] == 0
     assert hass.states.get(total).state == "2.0"
+
+
+async def test_new_firmware_stored_in_the_device_registry(full_hass, caplog):
+    """Registry lookup by identifier of the entry (2026.12 API, 2026.2 fallback),
+    and no deprecated device registry call (removed in 2027)."""
+    hass = full_hass
+    entry = await setup_entry(hass, SINGLE)
+    battery = entry.runtime_data.coordinator.device_coordinators["bc2a33000010"]
+    battery._update_device_version({"device": "VenusE 3.0", "ver": 152})
+    device = dr.async_get(hass).async_get(device_id_of(hass, "bc2a33000010"))
+    assert device.sw_version == "152"
+    assert entry.data["firmware"] == 152
+    await hass.services.async_call(  # services resolve the device's entry
+        DOMAIN, "request_data_sync", {"device_id": device.id}, blocking=True
+    )
+    assert "deprecated" not in caplog.text
