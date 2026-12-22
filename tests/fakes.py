@@ -55,6 +55,7 @@ class FakeApi:
     is_available = True
     consecutive_failures = 0
     failures_before_unavailable = 3
+    breaker_state = "closed"
 
     def __init__(self, es=None, bat=None, device=None, mode=None, em=None):
         self.values: dict[str, Any] = {

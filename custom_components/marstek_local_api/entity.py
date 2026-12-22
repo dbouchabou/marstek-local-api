@@ -29,12 +29,18 @@ class MarstekEntityDescription(EntityDescription):
 
     ``category``: data category the entity reads (polling on demand and
     freshness). ``capability``: the entity only exists for models that have
-    it (device_capabilities.py). ``value_fn``: value from the coordinator data.
+    it (device_capabilities.py). ``value_fn``: value from the coordinator
+    data; ``coordinator_fn``: value from the coordinator itself.
+    ``attributes_fn``: state attributes from the coordinator.
+    ``always_available``: available even when the battery is not reachable.
     """
 
     category: str | None = None
     capability: str | None = None
     value_fn: Callable[[dict], Any] | None = None
+    coordinator_fn: Callable[[Any], Any] | None = None
+    attributes_fn: Callable[[Any], dict[str, Any]] | None = None
+    always_available: bool = False
 
 
 def battery_device_info(coordinator: MarstekDataUpdateCoordinator) -> DeviceInfo:
@@ -67,6 +73,33 @@ class MarstekEntity(CoordinatorEntity):
         self._attr_unique_id = f"{unique_id_prefix}_{description.key}"
         self._attr_device_info = device_info
 
+    @property
+    def _keeps_last_value(self) -> bool:
+        """Shows its last valid value when its category is stale (energy counters)."""
+        return False
+
+    def _value(self) -> Any:
+        """Value of the entity; None (unknown) when its category is stale."""
+        description = self.entity_description
+        if description.coordinator_fn:
+            return description.coordinator_fn(self.coordinator)
+        if not description.value_fn:
+            return None
+        if (
+            description.category
+            and not self._keeps_last_value
+            and not self.coordinator.is_category_fresh(description.category)
+        ):
+            return None
+        return description.value_fn(self.coordinator.data)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Attributes computed from the coordinator, if the description has some."""
+        if self.entity_description.attributes_fn:
+            return self.entity_description.attributes_fn(self.coordinator)
+        return None
+
 
 class MarstekBatteryEntity(MarstekEntity):
     """Entity of one battery, listening to that battery's coordinator only.
@@ -75,6 +108,11 @@ class MarstekBatteryEntity(MarstekEntity):
     its own entities only. The entity declares the category it reads once
     added to Home Assistant (disabled entities are never added): categories
     nobody reads are not polled (wifi, ble).
+
+    Available while the battery is reachable (coordinator.is_reachable),
+    re-evaluated at each due time of its clock, even without an answer.
+    Energy counters stay available with their last valid value once the
+    battery answered since start; ``always_available`` entities always are.
     """
 
     coordinator: MarstekDataUpdateCoordinator
@@ -91,8 +129,12 @@ class MarstekBatteryEntity(MarstekEntity):
 
     @property
     def available(self) -> bool:
-        """Available once the battery has any data (transient failures keep it)."""
-        return bool(self.coordinator.data)
+        """See the class docstring: the only availability rule of battery entities."""
+        if self.entity_description.always_available:
+            return True
+        if self._keeps_last_value:
+            return self.coordinator.answered_since_start
+        return self.coordinator.is_reachable
 
     async def async_added_to_hass(self) -> None:
         """Register the category of this entity."""
@@ -133,8 +175,9 @@ class MarstekSystemEntity(MarstekEntity):
 
     @property
     def available(self) -> bool:
-        """Available once aggregates were computed."""
-        return bool((self.coordinator.data or {}).get("aggregates"))
+        """Available while at least one battery is reachable."""
+        aggregates = (self.coordinator.data or {}).get("aggregates") or {}
+        return aggregates.get("reachable_devices", 0) > 0
 
 
 def battery_entities[EntityT: MarstekBatteryEntity, DescriptionT: MarstekEntityDescription](

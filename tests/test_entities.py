@@ -37,6 +37,7 @@ def test_binary_sensors():
         "discharging_enabled": "battery",
         "bluetooth_connected": "ble",
         "ct_connected": "em",
+        "reachable": None,  # from the coordinator, no data category
     }
     for key in ("charging_enabled", "discharging_enabled", "ct_connected"):
         assert BINARY[key].entity_category is None
@@ -50,5 +51,5 @@ def test_every_declared_category_is_polled_or_static():
     assert all(d.category is None for d in se.AGGREGATE_SENSOR_TYPES)
     known = set(co.CATEGORY_TIERS) | co.STATIC_CATEGORIES
     for description in (*SENSORS.values(), *BINARY.values()):
-        assert description.category in known, description.key
+        assert description.category in known or description.coordinator_fn, description.key
     assert co.STATIC_CATEGORIES == {"device", "wifi", "ble", "_diagnostic"}

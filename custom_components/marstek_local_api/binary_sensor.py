@@ -57,6 +57,19 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("em", {}).get("ct_state") == CT_STATE_CONNECTED,
         category="em",
     ),
+    # Battery answering (lot 2, function D); itself always available.
+    MarstekBinarySensorEntityDescription(
+        key="reachable",
+        name="Reachable",
+        device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        coordinator_fn=lambda coordinator: coordinator.is_reachable,
+        attributes_fn=lambda coordinator: {
+            "seconds_since_last_message": coordinator.seconds_since_last_message(),
+            "circuit_breaker": coordinator.api.breaker_state,
+        },
+        always_available=True,
+    ),
 )
 
 
@@ -78,7 +91,5 @@ class MarstekBinarySensor(MarstekBatteryEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        """Return true if the binary sensor is on."""
-        if self.entity_description.value_fn:
-            return self.entity_description.value_fn(self.coordinator.data)
-        return None
+        """Return true if the binary sensor is on; unknown when its category is stale."""
+        return self._value()

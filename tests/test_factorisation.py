@@ -139,7 +139,8 @@ async def test_diagnostics_masked(full_hass):
     assert battery["sensor_data"]["wifi"]["ssid"] == "**REDACTED**"
     assert battery["sensor_data"]["wifi"]["rssi"] == -50
     assert battery["circuit_breaker"] == {
-        "available": True, "consecutive_failures": 0, "failures_before_unavailable": 3,
+        "state": "closed", "available": True, "consecutive_failures": 0,
+        "failures_before_unavailable": 3,
     }
     assert set(battery["seconds_since_last_read"]) >= {"device", "es", "battery", "mode", "wifi"}
     assert battery["target_interval"] == 120

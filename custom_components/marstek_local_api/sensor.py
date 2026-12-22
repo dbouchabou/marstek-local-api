@@ -1,7 +1,6 @@
 """Sensor platform for Marstek Local API."""
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,7 +23,7 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .coordinator import MarstekConfigEntry, MarstekDataUpdateCoordinator
+from .coordinator import MarstekConfigEntry
 from .entity import (
     MarstekBatteryEntity,
     MarstekEntityDescription,
@@ -37,13 +36,7 @@ from .sanitize import available_capacity_wh, battery_state
 
 @dataclass(frozen=True, kw_only=True)
 class MarstekSensorEntityDescription(MarstekEntityDescription, SensorEntityDescription):
-    """Describes a Marstek sensor.
-
-    ``coordinator_fn``: value computed from the battery coordinator itself
-    instead of its data.
-    """
-
-    coordinator_fn: Callable[[MarstekDataUpdateCoordinator], Any] | None = None
+    """Describes a Marstek sensor."""
 
 
 def _wh_to_kwh(value: float | int | None) -> float | None:
@@ -373,6 +366,7 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         coordinator_fn=lambda coordinator: coordinator.seconds_since_last_message(),
         category="_diagnostic",
+        always_available=True,
     ),
     # Operating mode
     MarstekSensorEntityDescription(
@@ -562,16 +556,14 @@ class MarstekSensor(MarstekBatteryEntity, SensorEntity):
     entity_description: MarstekSensorEntityDescription
 
     @property
+    def _keeps_last_value(self) -> bool:
+        """Energy counters keep their last valid value (no gaps in statistics)."""
+        return self.entity_description.state_class == SensorStateClass.TOTAL_INCREASING
+
+    @property
     def native_value(self) -> Any:
         """Return the state of the sensor."""
-        description = self.entity_description
-        if description.coordinator_fn:
-            return description.coordinator_fn(self.coordinator)
-        if not description.value_fn:
-            return None
-        if description.category and not self.coordinator.is_category_fresh(description.category):
-            return None
-        return description.value_fn(self.coordinator.data)
+        return self._value()
 
 
 class MarstekSystemSensor(MarstekSystemEntity, SensorEntity):
@@ -582,6 +574,4 @@ class MarstekSystemSensor(MarstekSystemEntity, SensorEntity):
     @property
     def native_value(self) -> Any:
         """Return the state of the sensor."""
-        if self.entity_description.value_fn:
-            return self.entity_description.value_fn(self.coordinator.data)
-        return None
+        return self._value()

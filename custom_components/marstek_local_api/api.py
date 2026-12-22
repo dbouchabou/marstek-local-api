@@ -258,6 +258,13 @@ class MarstekUDPClient:
         return 0 < self.failures_before_unavailable <= self._consecutive_failures
 
     @property
+    def breaker_state(self) -> str:
+        """closed (normal), open (battery skipped) or half_open (probe allowed)."""
+        if not self.breaker_tripped:
+            return "closed"
+        return "half_open" if self.is_available else "open"
+
+    @property
     def consecutive_failures(self) -> int:
         """Number of consecutive failures since the last successful command."""
         return self._consecutive_failures

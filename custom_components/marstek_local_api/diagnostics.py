@@ -79,7 +79,9 @@ def _battery_snapshot(coordinator: MarstekDataUpdateCoordinator) -> dict[str, An
         "seconds_since_last_message": coordinator.seconds_since_last_message(),
         "seconds_since_last_read": _seconds_ago(coordinator.category_last_read, now),
         "seconds_since_last_update": _seconds_ago(coordinator.category_last_updated, now),
+        "reachable": coordinator.is_reachable,
         "circuit_breaker": {
+            "state": api.breaker_state,
             "available": api.is_available,
             "consecutive_failures": api.consecutive_failures,
             "failures_before_unavailable": api.failures_before_unavailable,

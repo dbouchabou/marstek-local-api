@@ -394,6 +394,10 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         remaining = [rem for _, _, rem in weighted if rem is not None]
         aggregates["total_remaining_capacity"] = sum(remaining) if remaining else None
         aggregates["fresh_devices"] = len(es_fresh)
+        # System entities are available while one battery is reachable.
+        aggregates["reachable_devices"] = sum(
+            c.is_reachable for c in self.device_coordinators.values()
+        )
         return aggregates
 
     def _build_data(self) -> dict[str, Any]:
@@ -554,10 +558,21 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """Time (epoch) the last poll started."""
         return self._last_update_start
 
+    @property
+    def poll_period(self) -> float:
+        """Real period of this battery's polls: measured, at least scan_interval."""
+        return max(self.scan_interval, self._actual_interval or 0.0)
+
     def _tier_period(self, tier: str) -> float:
         """Effective period of a tier, using the measured cycle length."""
-        cycle = max(self.scan_interval, self._actual_interval or 0.0)
-        return TIER_MULTIPLIERS[tier] * cycle
+        return TIER_MULTIPLIERS[tier] * self.poll_period
+
+    @staticmethod
+    def _recent(stamp: float | None, period: float) -> bool:
+        """True while ``stamp`` is younger than STALENESS_MISSED_POLLS + 0.5 periods."""
+        if stamp is None:
+            return False
+        return time.time() - stamp < (STALENESS_MISSED_POLLS + 0.5) * period
 
     def _category_due(self, category: str, now: float) -> bool:
         """True when a category must be read in this poll.
@@ -633,11 +648,20 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """True while a category missed fewer than STALENESS_MISSED_POLLS polls."""
         if category in STATIC_CATEGORIES:
             return True
-        last_update = self.category_last_updated.get(category)
-        if last_update is None:
-            return False
-        period = self._tier_period(CATEGORY_TIERS.get(category, TIER_FAST))
-        return time.time() - last_update < (STALENESS_MISSED_POLLS + 0.5) * period
+        return self._recent(
+            self.category_last_updated.get(category),
+            self._tier_period(CATEGORY_TIERS.get(category, TIER_FAST)),
+        )
+
+    @property
+    def is_reachable(self) -> bool:
+        """Last successful answer younger than STALENESS_MISSED_POLLS + 0.5 polls."""
+        return self._recent(self.last_message_timestamp, self.poll_period)
+
+    @property
+    def answered_since_start(self) -> bool:
+        """The battery answered at least once since the entry was loaded."""
+        return self.last_message_timestamp is not None
 
     def seconds_since_last_message(self) -> int | None:
         """Seconds since the last successful answer of this battery."""
