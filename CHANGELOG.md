@@ -91,7 +91,11 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
   en 23,5 s ; erreur « did not answer » si rien ne répond ; une réponse referme le disjoncteur.
 - Réponse tardive (arrivée après l'échec de la commande) : comptée à part (`late_responses`,
   `*_late_total`) ; pour `ES.SetMode`, ligne INFO « Late answer to ES.SetMode… » et relecture du mode
-  (la batterie a pu appliquer un mode annoncé « sans réponse »).
+  si la batterie l'a appliqué (la commande annoncée « sans réponse » est retenue), ou « Late refusal of
+  ES.SetMode… » si elle l'a refusé (`set_result` faux ou erreur : aucune commande retenue). Dans les
+  deux cas la batterie redevient joignable.
+- Une réponse en erreur JSON-RPC à `ES.SetMode` est un refus (« refused … : API error … »), plus
+  « did not answer » : la batterie a répondu et redevient joignable.
 - Une réponse arrivée pendant la pause entre deux fenêtres termine la commande sans nouvelle trame.
   Les datagrammes sans identifiant de message entier sont ignorés. Une commande interrompue par le
   déchargement ne compte pas d'échec au disjoncteur.
