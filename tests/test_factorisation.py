@@ -124,10 +124,14 @@ async def test_diagnostics_masked(full_hass):
     await hass.async_block_till_done()
     diagnostics = await async_get_config_entry_diagnostics(hass, entry)
     dump = json.dumps(diagnostics, default=str)
-    for secret in ("bc2a3300000", "60cf8400000", "192.0.2.", "Maison"):
+    for secret in ("bc2a3300000", "60cf8400000", "192.0.2.", "Maison", "VenusE 3.0 000"):
         assert secret not in dump, secret
     assert diagnostics["entry"]["device_count"] == 3
     battery = diagnostics["devices"][0]
+    # Real statistics were recorded (the answer's "src" names the MAC).
+    stats = battery["command_compatibility"]["ES.GetStatus"]
+    assert stats["total_success"] >= 2 and stats["last_success_payload"]["bat_soc"] == 26
+    assert battery["device_name"] == "**REDACTED**"
     assert battery["sensor_data"]["wifi"]["ssid"] == "**REDACTED**"
     assert battery["sensor_data"]["wifi"]["rssi"] == -50
     assert battery["circuit_breaker"] == {

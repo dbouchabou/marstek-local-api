@@ -7,7 +7,8 @@ from typing import Any
 from homeassistant import config_entries
 
 from custom_components.marstek_local_api import coordinator as co
-from custom_components.marstek_local_api.api import MarstekAPIError
+from custom_components.marstek_local_api import const
+from custom_components.marstek_local_api.api import MarstekAPIError, MarstekUDPClient
 from custom_components.marstek_local_api.const import DOMAIN
 
 ES = {"bat_soc": 26, "bat_cap": 5120, "pv_power": 0, "ongrid_power": 312, "offgrid_power": 0,
@@ -26,6 +27,18 @@ READS = {
     "get_pv_status": "pv",
     "get_wifi_status": "wifi",
     "get_ble_status": "ble",
+}
+
+# JSON-RPC method of each read (statistics recorded like the real client).
+METHODS = {
+    "device": const.METHOD_GET_DEVICE,
+    "es": const.METHOD_ES_STATUS,
+    "bat": const.METHOD_BATTERY_STATUS,
+    "em": const.METHOD_EM_STATUS,
+    "mode": const.METHOD_ES_MODE,
+    "pv": const.METHOD_PV_STATUS,
+    "wifi": const.METHOD_WIFI_STATUS,
+    "ble": const.METHOD_BLE_STATUS,
 }
 
 
@@ -57,6 +70,12 @@ class FakeApi:
         self.calls: list[str] = []
         self.set_calls: list[dict] = []
         self.set_result: Any = True
+        self._command_stats: dict[str, dict] = {}
+
+    # Statistics: the real client's code.
+    _record_command_result = MarstekUDPClient._record_command_result
+    get_command_stats = MarstekUDPClient.get_command_stats
+    get_all_command_stats = MarstekUDPClient.get_all_command_stats
 
     # Backwards-compatible attribute access used by older tests.
     @property
@@ -91,7 +110,16 @@ class FakeApi:
         value = self.values.get(name)
         if isinstance(value, Exception):
             raise value
-        return dict(value) if value is not None else None
+        if value is None:
+            return None
+        device = self.values["device"]
+        self._record_command_result(
+            METHODS[name], success=True, attempt=1, latency=0.05, timeout=False, error=None,
+            # A real answer names its sender, MAC included.
+            response={"id": 1, "src": f"{device.get('device')}-{device.get('ble_mac')}",
+                      "result": dict(value)},
+        )
+        return dict(value)
 
     def __getattr__(self, attr):
         if attr in READS:
@@ -110,12 +138,6 @@ class FakeApi:
         if self.set_result is None:
             raise MarstekAPIError("No answer to ES.SetMode after 3 attempts")
         return bool(self.set_result)
-
-    def get_command_stats(self, _method):
-        return None
-
-    def get_all_command_stats(self):
-        return {}
 
 
 class FakeClient(FakeApi):

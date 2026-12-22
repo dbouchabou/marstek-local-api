@@ -59,6 +59,27 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+def _empty_command_stats() -> dict[str, Any]:
+    """Statistics of a command never attempted."""
+    return {
+        "total_attempts": 0,
+        "total_success": 0,
+        "total_timeouts": 0,
+        "total_failures": 0,
+        "last_success": None,
+        "last_attempt": None,
+        "last_latency": None,
+        "last_timeout": False,
+        "last_error": None,
+        "last_error_code": None,
+        "last_updated": None,
+        "last_success_at": None,
+        "last_success_payload": None,
+        "unsupported_error_count": 0,
+        "supported": None,
+    }
+
+
 def _sender_address(host: str | None) -> str | None:
     """Address the answers of ``host`` come from, None when unknown.
 
@@ -544,26 +565,7 @@ class MarstekUDPClient:
         response: dict[str, Any] | None = None,
     ) -> None:
         """Track command attempt statistics for diagnostics."""
-        stats = self._command_stats.setdefault(
-            method,
-            {
-                "total_attempts": 0,
-                "total_success": 0,
-                "total_timeouts": 0,
-                "total_failures": 0,
-                "last_success": None,
-                "last_attempt": None,
-                "last_latency": None,
-                "last_timeout": False,
-                "last_error": None,
-                "last_error_code": None,
-                "last_updated": None,
-                "last_success_at": None,
-                "last_success_payload": None,
-                "unsupported_error_count": 0,
-                "supported": None,
-            },
-        )
+        stats = self._command_stats.setdefault(method, _empty_command_stats())
         stats["total_attempts"] += 1
         if success:
             stats["total_success"] += 1
@@ -581,7 +583,9 @@ class MarstekUDPClient:
         stats["last_updated"] = time.time()
         if success:
             stats["last_success_at"] = stats["last_updated"]
-            stats["last_success_payload"] = deepcopy(response) if response is not None else None
+            # Only the result: the envelope's "src" names the sender, MAC included.
+            result = (response or {}).get("result")
+            stats["last_success_payload"] = deepcopy(result) if result is not None else None
         if error_code == ERROR_METHOD_NOT_FOUND:
             stats["unsupported_error_count"] = stats.get("unsupported_error_count", 0) + 1
             if stats["unsupported_error_count"] >= 2:
@@ -594,29 +598,10 @@ class MarstekUDPClient:
 
     def get_all_command_stats(self) -> dict[str, dict[str, Any]]:
         """Return snapshot of all command statistics (including never-attempted)."""
-        all_stats = {}
-        for method in ALL_API_METHODS:
-            if method in self._command_stats:
-                all_stats[method] = dict(self._command_stats[method])
-            else:
-                all_stats[method] = {
-                    "total_attempts": 0,
-                    "total_success": 0,
-                    "total_timeouts": 0,
-                    "total_failures": 0,
-                    "last_success": None,
-                    "last_attempt": None,
-                    "last_latency": None,
-                    "last_timeout": False,
-                    "last_error": None,
-                    "last_error_code": None,
-                    "last_updated": None,
-                    "last_success_at": None,
-                    "last_success_payload": None,
-                    "unsupported_error_count": 0,
-                    "supported": None,
-                }
-        return all_stats
+        return {
+            method: dict(self._command_stats.get(method) or _empty_command_stats())
+            for method in ALL_API_METHODS
+        }
 
     async def broadcast(self, message: str) -> None:
         """Broadcast a message on all detected interfaces."""

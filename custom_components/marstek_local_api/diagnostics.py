@@ -9,9 +9,12 @@ from homeassistant.helpers.redact import async_redact_data
 
 from .coordinator import MarstekConfigEntry, MarstekDataUpdateCoordinator
 
-# Network identity of the batteries and of the home network.
+# Network identity of the batteries and of the home network. The device
+# name ends with the last MAC digits; "src" (answer envelope) holds the MAC.
 TO_REDACT = {
     "title",
+    "device_name",
+    "src",
     "wifi_mac",
     "ble_mac",
     "ip",
