@@ -501,8 +501,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         # mode command updates the first only.
         self.category_last_updated: dict[str, float] = {}
         self.category_last_read: dict[str, float] = {}
-        self._force_full_poll = False
-        self._full_poll = False  # the running poll reads every category
+        # Time of a pending sync request: every category not read since then
+        # is due (in the running poll and the next one).
+        self._force_since: float | None = None
         self._poll_lock = asyncio.Lock()
         self._last_scheduled_start: float | None = None
         self._unsub_clock: CALLBACK_TYPE | None = None
@@ -564,7 +565,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         postpone ES.GetMode, or a controller commanding every minute would
         hide a battery leaving the commanded mode by itself.
         """
-        if self._full_poll or self._force_full_poll:
+        if self._force_since is not None and (
+            self.category_last_read.get(category, float("-inf")) <= self._force_since
+        ):
             return True
         if category == "mode" and self.mode_every_cycle:
             return True
@@ -593,8 +596,14 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         return self._next_poll_at - time.time()
 
     def force_full_poll(self) -> None:
-        """Every category due: in the running poll and the next one (sync request)."""
-        self._force_full_poll = True
+        """Sync request: every category not read since now is due.
+
+        A poll running at that moment reads what it has not read yet; the
+        next one reads the rest (only es/battery, read before the request),
+        so nothing is read twice (ES.GetMode stays rare on firmware 148).
+        """
+        if self._force_since is None:
+            self._force_since = time.time()
 
     # ---- category users --------------------------------------------------
 
@@ -1056,13 +1065,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         async with self._poll_lock:
             if self._stopped:  # waited for the lock while the entry unloaded
                 return None
-            # A sync requested during this poll applies to what remains of it
-            # (_category_due) and to the next one (flag left set).
-            self._full_poll, self._force_full_poll = self._force_full_poll, False
-            try:
-                self.data = await self._poll(scheduled)
-            finally:
-                self._full_poll = False
+            self.data = await self._poll(scheduled)
         return True
 
     async def _poll(self, scheduled: bool = False) -> dict[str, Any]:
@@ -1132,6 +1135,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                     if self.is_category_used(category) and self._category_due(category, now):
                         successes += await self._fetch(category, request, kwargs())
 
+            if self._force_since is not None and now >= self._force_since:
+                # This poll started after the sync request: everything was read.
+                self._force_since = None
             self.update_count += 1
             if successes:
                 self.last_message_timestamp = time.time()

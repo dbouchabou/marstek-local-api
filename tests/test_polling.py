@@ -129,26 +129,10 @@ async def test_read_back_only_when_mode_changes(hass):
     assert api.calls == []
 
 
-async def test_sync_requested_during_a_poll_applies_to_the_next(hass):
-    api = FakeApi()
-    c = make(hass, api)
-    await run(c)
-    age(c, 120)
-    gate = api.gates["es"] = asyncio.Event()
-    poll = asyncio.create_task(run(c))
-    await asyncio.sleep(0)
-    c.force_full_poll()  # e.g. request_data_sync while the poll waits
-    gate.set()
-    await poll
-    api.calls.clear()
-    age(c, 120)
-    await run(c)
-    assert api.calls == ["es", "bat", "em", "mode", "device"]
-
-
 async def test_sync_during_a_poll_completes_that_poll(hass):
-    """request_data_sync while a poll waits: the rest of it reads everything,
-    and the next poll is full too."""
+    """request_data_sync while a poll waits: the rest of that poll reads every
+    category; the next poll reads only what was read before the request
+    (es, battery), so ES.GetMode is not read twice."""
     api = FakeApi()
     c = make(hass, api)
     await run(c)
@@ -160,12 +144,13 @@ async def test_sync_during_a_poll_completes_that_poll(hass):
     c.force_full_poll()  # request_data_sync during the poll
     gate.set()
     await poll
-    full = ["es", "bat", "em", "mode", "device"]
-    assert api.calls == full  # em, mode, device read in the running poll
+    assert api.calls == ["es", "bat", "em", "mode", "device"]
     api.calls.clear()
-    age(c, 120)
     await run(c)
-    assert api.calls == full
+    assert api.calls == ["es", "bat"]
+    api.calls.clear()
+    await run(c)  # request served: back to the tiers
+    assert api.calls == ["es", "bat"] and c._force_since is None
 
 
 async def test_refresh_skipped_during_a_poll_publishes_nothing(hass):
@@ -190,7 +175,7 @@ async def test_refresh_skipped_during_a_poll_publishes_nothing(hass):
 
 async def test_async_sync_during_a_poll(hass):
     """request_data_sync path while a poll waits: that poll ends with every
-    category, then a full poll follows at once (no waiting for the clock)."""
+    category, then the sync's own poll reads the rest at once."""
     api = FakeApi()
     c = make(hass, api)
     await run(c)
@@ -203,4 +188,4 @@ async def test_async_sync_during_a_poll(hass):
     await asyncio.sleep(0)
     gate.set()
     await asyncio.gather(poll, sync)
-    assert api.calls == ["es", "bat", "em", "mode", "device"] * 2
+    assert api.calls == ["es", "bat", "em", "mode", "device", "es", "bat"]
