@@ -1,0 +1,122 @@
+"""Test doubles: a fake MarstekUDPClient that never opens a socket."""
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from custom_components.marstek_local_api import coordinator as co
+from custom_components.marstek_local_api.api import MarstekAPIError
+
+ES = {"bat_soc": 26, "bat_cap": 5120, "pv_power": 0, "ongrid_power": 312, "offgrid_power": 0,
+      "total_pv_energy": 0, "total_grid_output_energy": 1000, "total_grid_input_energy": 2000,
+      "total_load_energy": 0}
+BAT = {"soc": 26, "bat_temp": 24, "bat_capacity": 1331, "rated_capacity": 5120,
+       "charg_flag": True, "dischrg_flag": True}
+
+# Names recorded in FakeApi.calls for each read request.
+READS = {
+    "get_device_info": "device",
+    "get_es_status": "es",
+    "get_battery_status": "bat",
+    "get_em_status": "em",
+    "get_es_mode": "mode",
+    "get_pv_status": "pv",
+    "get_wifi_status": "wifi",
+    "get_ble_status": "ble",
+}
+
+
+class FakeApi:
+    """Async fake of MarstekUDPClient.
+
+    ``values[name]``: answer of a read (None = no answer, Exception = raised).
+    ``gates[name]``: an asyncio.Event the read waits for (simulates latency).
+    ``set_result``: True/False answer to ES.SetMode, or an exception to raise.
+    """
+
+    host = "192.168.1.3"
+    is_available = True
+    consecutive_failures = 0
+
+    def __init__(self, es=None, bat=None, device=None, mode=None, em=None):
+        self.values: dict[str, Any] = {
+            "device": device or {"device": "VenusE 3.0", "ver": 151, "ble_mac": "aa"},
+            "es": dict(es if es is not None else ES),
+            "bat": dict(bat if bat is not None else BAT),
+            "em": em or {"a_power": 100, "total_power": 100},
+            "mode": mode or {"mode": "Auto"},
+            "pv": {},
+            "wifi": {"rssi": -45},
+            "ble": {"state": "connect"},
+        }
+        self.gates: dict[str, asyncio.Event] = {}
+        self.calls: list[str] = []
+        self.set_calls: list[dict] = []
+        self.set_result: Any = True
+
+    # Backwards-compatible attribute access used by older tests.
+    @property
+    def es(self):
+        return self.values["es"]
+
+    @es.setter
+    def es(self, value):
+        self.values["es"] = value
+
+    @property
+    def bat(self):
+        return self.values["bat"]
+
+    @bat.setter
+    def bat(self, value):
+        self.values["bat"] = value
+
+    @property
+    def device(self):
+        return self.values["device"]
+
+    @device.setter
+    def device(self, value):
+        self.values["device"] = value
+
+    async def _read(self, name: str):
+        self.calls.append(name)
+        gate = self.gates.get(name)
+        if gate is not None:
+            await gate.wait()
+        value = self.values.get(name)
+        if isinstance(value, Exception):
+            raise value
+        return dict(value) if value is not None else None
+
+    def __getattr__(self, attr):
+        if attr in READS:
+            name = READS[attr]
+
+            async def read(**_kwargs):
+                return await self._read(name)
+
+            return read
+        raise AttributeError(attr)
+
+    async def set_es_mode(self, config: dict) -> bool:
+        self.set_calls.append(config)
+        if isinstance(self.set_result, Exception):
+            raise self.set_result
+        if self.set_result is None:
+            raise MarstekAPIError("No answer to ES.SetMode after 3 attempts")
+        return bool(self.set_result)
+
+    def get_command_stats(self, _method):
+        return None
+
+
+def make(hass, api, mac="aa", model="VenusE 3.0", entry=None):
+    """Battery coordinator on a fake API (120 s cycle like in production)."""
+    return co.MarstekDataUpdateCoordinator(hass, api, model, 151, model, 120, entry, mac)
+
+
+async def run(c):
+    """One polling cycle, as the multi-device coordinator does it."""
+    c.data = await c._async_update_data()
+    return c.data

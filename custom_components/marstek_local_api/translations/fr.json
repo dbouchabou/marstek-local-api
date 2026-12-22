@@ -1,0 +1,148 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Marstek Local API",
+        "description": "Configurer l'intégration Marstek Local API.",
+        "data": {
+          "host": "Hôte (adresse IP)",
+          "port": "Port UDP"
+        }
+      },
+      "discovery": {
+        "title": "Découverte des appareils Marstek",
+        "description": "Choisissez une batterie découverte, sélectionnez « Tous les appareils » pour ajouter toutes les batteries dans une seule entrée, ou « Saisie manuelle » si votre batterie n'a pas été trouvée.",
+        "data": {
+          "device": "Appareil"
+        }
+      },
+      "manual": {
+        "title": "Configuration manuelle",
+        "description": "Saisissez l'adresse IP et le port UDP de votre batterie Marstek.",
+        "data": {
+          "host": "Hôte (adresse IP)",
+          "port": "Port UDP"
+        }
+      },
+      "discovery_confirm": {
+        "title": "Confirmer l'appareil Marstek",
+        "description": "Ajouter {name} à Home Assistant ?"
+      }
+    },
+    "error": {
+      "cannot_connect": "Impossible de se connecter à la batterie. Vérifiez l'adresse IP, le port et que l'appareil est joignable sur le réseau local.",
+      "device_not_found": "L'appareil sélectionné est introuvable.",
+      "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
+    },
+    "abort": {
+      "already_configured": "Cet appareil Marstek est déjà configuré.",
+      "cannot_connect": "Impossible de se connecter à la batterie.",
+      "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options Marstek Local API",
+        "description": "Choisissez une action à effectuer.",
+        "data": {
+          "action": "Action"
+        }
+      },
+      "scan_interval": {
+        "title": "Intervalle de mise à jour",
+        "description": "Fréquence (en secondes) à laquelle Home Assistant interroge chaque batterie pour les données prioritaires (ES.GetStatus, Bat.GetStatus). Des valeurs plus basses donnent des données plus fraîches mais augmentent la pression UDP sur le firmware. Plage : 15-900 secondes.",
+        "data": {
+          "scan_interval": "Intervalle de mise à jour (secondes)"
+        }
+      },
+      "request_delay": {
+        "title": "Délai entre requêtes (par appareil)",
+        "description": "Délai minimal (en secondes) entre deux commandes API consécutives envoyées à la même batterie. Une valeur plus élevée réduit la rafale UDP imposée au firmware, ce qui peut aider sur les unités dont le canal CT/EM est étranglé par le trafic API. Plage : 0,0-10,0 secondes.",
+        "data": {
+          "request_delay": "Délai entre requêtes (secondes)"
+        }
+      },
+      "max_failures": {
+        "title": "Seuil de défaillance (disjoncteur)",
+        "description": "Nombre d'échecs consécutifs avant déclenchement du disjoncteur pour une batterie. Une fois déclenché, le coordinateur saute les cycles de polling de cette batterie jusqu'à une commande réussie ultérieure — cela évite d'aggraver un problème firmware en martelant un appareil qui ne répond plus. Mettez 0 pour désactiver le disjoncteur (comportement historique). Plage : 0-20.",
+        "data": {
+          "max_failures": "Échecs consécutifs maximum"
+        }
+      },
+      "poll_settings": {
+        "title": "Bascules de polling",
+        "description": "Désactivez le polling de certains appels API quand la pression sur le firmware l'emporte sur la valeur des données.\n\n• ES.GetMode (poll_mode) : si vous observez des resets corrélés au polling du mode — notamment sur le firmware Venus V148 — désactivez. Le capteur operating_mode cesse de se rafraîchir.\n\n• EM.GetStatus (poll_em) : si vous alimentez la batterie en données CT via un Shelly Pro 3EM externe (réel ou virtuel via l'add-on marstek_virtual_shelly), interroger la batterie pour ses propres données EM est redondant et ajoute de la pression UDP pour rien. Désactivez ; les capteurs ct_phase_*_power et ct_total_power cessent de se rafraîchir.\n\nCes bascules n'affectent que le palier de priorité moyenne. Les requêtes haute priorité (ES.GetStatus, Bat.GetStatus) ne sont pas configurables.",
+        "data": {
+          "poll_mode": "Interroger le mode de fonctionnement (ES.GetMode)",
+          "poll_em": "Interroger le compteur d'énergie (EM.GetStatus)"
+        }
+      },
+      "edit_device_ip": {
+        "title": "Modifier IP / port",
+        "description": "Sélectionnez la batterie à modifier. L'écran suivant permettra de changer son adresse IP et son port.",
+        "data": {
+          "device": "Batterie"
+        }
+      },
+      "edit_device_ip_form": {
+        "title": "Modifier IP / port",
+        "description": "Modification de la batterie : {device_name}\n\nSaisissez la nouvelle adresse IP (et éventuellement le port UDP). Home Assistant vérifiera la connectivité ainsi que la correspondance du MAC de l'appareil qui répond avant d'enregistrer — cela évite de repointer accidentellement l'entrée vers une autre batterie.",
+        "data": {
+          "host": "Adresse IP",
+          "port": "Port UDP"
+        }
+      },
+      "rename_device": {
+        "title": "Renommer une batterie",
+        "description": "Choisissez une batterie et saisissez son nouveau nom d'affichage. Le device et les entités Home Assistant sont mis à jour automatiquement.",
+        "data": {
+          "device": "Batterie",
+          "name": "Nouveau nom"
+        }
+      },
+      "remove_device": {
+        "title": "Supprimer une batterie",
+        "description": "Choisissez une batterie à retirer de cette entrée. Vous ne pouvez pas retirer le dernier appareil — supprimez l'intégration entière à la place.",
+        "data": {
+          "device": "Batterie"
+        }
+      },
+      "add_device": {
+        "title": "Ajouter une batterie",
+        "description": "Choisissez une batterie nouvellement découverte, ou « Saisie manuelle » si elle n'a pas été détectée automatiquement.",
+        "data": {
+          "device": "Batterie"
+        }
+      },
+      "add_device_manual": {
+        "title": "Ajouter une batterie (manuel)",
+        "description": "Saisissez l'adresse IP et le port UDP de la nouvelle batterie.",
+        "data": {
+          "host": "Adresse IP",
+          "port": "Port UDP"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Impossible de se connecter à la batterie à cette adresse IP. Vérifiez l'adresse, le port et que l'appareil est joignable sur le réseau local.",
+      "device_not_found": "L'appareil sélectionné est introuvable.",
+      "host_already_configured": "Une autre batterie de cette entrée utilise déjà cette adresse IP.",
+      "device_already_configured": "Cette batterie est déjà configurée dans cette entrée.",
+      "mac_mismatch": "L'appareil à cette IP a répondu avec un MAC différent de celui attendu. Pour pointer cette entrée vers une autre batterie, utilisez « Supprimer une batterie » puis « Ajouter une batterie ».",
+      "invalid_name": "Le nom ne peut pas être vide.",
+      "cannot_remove_last_device": "Vous ne pouvez pas retirer le dernier appareil. Supprimez l'entrée d'intégration à la place.",
+      "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
+    },
+    "abort": {
+      "device_not_found": "L'appareil sélectionné est introuvable.",
+      "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
+    }
+  },
+  "issues": {
+    "identity_mismatch": {
+      "title": "Une batterie Marstek répond avec une autre identité",
+      "description": "La batterie jointe à l'adresse {host} répond avec la MAC {answered}, alors que l'intégration la connaît sous {configured}. Soit la batterie a été remplacée, soit le routeur a donné cette adresse IP à une autre batterie (ses données seraient alors attribuées à la mauvaise batterie). Réservez des adresses IP fixes pour les batteries dans le routeur. Si la batterie a été remplacée volontairement, vous pouvez ignorer cet avertissement."
+    }
+  }
+}

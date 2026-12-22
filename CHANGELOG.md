@@ -1,0 +1,88 @@
+# Journal des modifications
+
+Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Marstek Venus),
+version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
+Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
+
+## [Lot 1 — corrections sûres] — 22/12/2026
+
+Déployé le 22/12/2026 à 14 h 45 sur l'installation de référence (Home Assistant 2026.12.2,
+3 × Venus E 3.0, firmwares 148 / 150 / 151). Spécification : `docs/lot1-corrections-sures.md`.
+Testé contre Home Assistant 2026.2.3 (67 tests).
+
+### Ajouté
+- Événement `marstek_local_api_mode_changed`, émis à chaque changement du mode lu sur une batterie
+  (sauf au premier mode lu après le démarrage). Données : `device_mac`, `host`, `from_mode`, `to_mode`,
+  `commanded` (mode demandé par Home Assistant il y a moins de 120 s), `last_command_mode`,
+  `seconds_since_command`, `passive_expired` (fin du compte à rebours d'un mode passif), `soc`,
+  `ongrid_power`. Une ligne de journal de niveau INFO signale chaque changement que Home Assistant
+  n'a pas demandé (application Marstek, cloud, firmware).
+- Limites selon le modèle (`device_capabilities.py`) : puissance maximale (`max_power_w` : Venus E
+  et C 2 500 W, D 2 200 W, A 1 500 W, E mini 800 W) et nombre de créneaux manuels (10, E mini 6).
+- Module `entity.py` : chaque entité déclare au coordinateur la catégorie de données qu'elle affiche.
+
+### Modifié
+- **Un seul chemin pour changer de mode** (`async_set_mode` du coordinateur de batterie), utilisé par
+  les boutons et par les quatre services. Une seule commande `ES.SetMode` par action (l'API fait déjà
+  3 essais de 12 s) ; plus de deuxième boucle d'essais dans les boutons (jusqu'à 2 min de blocage
+  auparavant). Messages d'erreur distincts : batterie qui refuse, qui ne répond pas, injoignable.
+- **Relevés programmés sur les lectures réussies** : une catégorie dont la lecture a échoué est
+  relue au cycle suivant (avant : 10 min plus tard pour le compteur CT et le mode, 20 min pour le
+  Wi-Fi). La lecture périodique du mode (`ES.GetMode`, toutes les ~10 min) n'est plus repoussée par
+  les commandes : un contrôleur qui commande chaque minute ne masque plus un retour spontané en Auto.
+- **Relecture du mode après une commande** seulement si le mode commandé diffère du dernier mode lu
+  (moins de `ES.GetMode`, utile pour le firmware 148 signalé sensible à cette lecture).
+- Wi-Fi et Bluetooth relevés seulement si une entité active les affiche, et dès le 2e cycle après
+  le démarrage (avant : 20 min).
+- Services `set_passive_mode`, `set_manual_schedule(s)` : refusent une puissance au-delà de la limite
+  du modèle et un créneau inexistant ; `clear_manual_schedules` parcourt le nombre de créneaux du
+  modèle ; plus de pauses de 0,3 / 0,5 s entre créneaux (l'espacement par batterie suffit).
+  `services.yaml` : bornes à ±2 500 W, description précisant qu'écrire un créneau passe la batterie
+  en mode Manuel.
+- Entités : capteurs réseau et identité en catégorie diagnostic ; SSID, IP, passerelle, masque, DNS,
+  modèle, MAC Bluetooth et Wi-Fi, adresse IP et « Bluetooth connected » désactivés par défaut
+  (nouvelles installations). « Charging enabled » n'a plus la classe « en charge » (c'est une
+  autorisation, pas un état).
+
+### Corrigé
+- **Cache d'une batterie écrasé** : une commande de mode reçue pendant un relevé était effacée par
+  l'ancienne valeur à la fin du relevé (jusqu'à 10 min d'affichage faux). Le cache n'est plus jamais
+  copié pendant une attente réseau ; une seule méthode l'écrit.
+- Réponses UDP acceptées depuis n'importe quelle adresse : seules celles de la batterie visée sont
+  prises en compte (adresse IP normalisée ; pas de filtre pour un nom d'hôte ni pour la découverte).
+- Socket UDP perdu : rouvert à la commande suivante, un seul même si plusieurs commandes arrivent en
+  même temps ; un client fermé au déchargement ne rouvre plus jamais de socket.
+- Sauvegarde des compteurs d'énergie repoussée indéfiniment tant que des commandes arrivaient
+  (risque de perte en cas d'arrêt brutal) : elle suit désormais les seuls cycles de relevé.
+- Drapeau `skip_reload` resté levé quand la mise à jour de l'entrée ne changeait rien (le
+  rechargement suivant aurait été ignoré).
+
+### Retiré
+- Capteurs « CT parse state » (champ absent de la documentation officielle, toujours inconnu) et
+  « Discharge flag » (doublon du capteur binaire « Discharging enabled »).
+- Code mort : boucle d'essais des boutons, constantes `MAX_RETRIES` / `RETRY_DELAY`, mises à jour de
+  cache dupliquées entre boutons et services.
+
+### À savoir pour la mise à jour
+- Les entités existantes gardent leur état actif : désactiver à la main celles qui ne servent pas
+  (sinon le Wi-Fi et le Bluetooth restent relevés).
+- Supprimer les entités `*_ct_parse_state` et `*_discharge_flag` devenues orphelines.
+- Un contrôleur externe qui envoyait plus de 2 500 W à une Venus E reçoit désormais une erreur.
+
+## [Base de production] — 18-19/12/2026
+
+État de départ de ce dépôt (commit `47998ed`), copie exacte de l'installation de référence.
+Par rapport à jaapp 1.2.0.rc7, il comprend les modifications de mai 2026 (un socket UDP par batterie,
+disjoncteur, délai entre commandes, options `poll_mode` / `poll_em`, étalement des relevés, édition
+d'adresse IP) et celles des 18-19/12/2026 :
+- `sanitize.py` : rejet des valeurs impossibles envoyées par le firmware (± (2³²−1) × 10ᵏ, puissances
+  16 bits), compteurs d'énergie à croissance plausible, remise à zéro acceptée après 3 lectures
+  cohérentes (batterie remplacée) ;
+- totaux du système qui ne reculent jamais, conservés au redémarrage ;
+- puissance batterie recalculée quand le firmware ne l'envoie pas ;
+- fraîcheur des données mesurée sur la durée réelle du cycle ;
+- délais : lectures 6 s × 2 essais, changement de mode 12 s × 3 essais ;
+- nouvelle version de firmware enregistrée sans recharger l'intégration ;
+- réparation Home Assistant quand une batterie répond avec une autre adresse MAC ;
+- entités créées selon le modèle (pas de PV sur les Venus C et E, ni tension, courant, code erreur) ;
+- publication sans repousser le relevé suivant.
