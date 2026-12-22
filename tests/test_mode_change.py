@@ -214,11 +214,11 @@ async def test_late_answer_to_set_mode_reads_the_mode_back(hass):
     c = make(hass, api)
     await run(c)
     api.calls.clear()
-    api.on_late_set_mode()  # the client saw a late answer to ES.SetMode
+    api.on_late_set_mode(PASSIVE)  # the client saw a late answer to ES.SetMode
     await hass.async_block_till_done(wait_background_tasks=True)
     assert api.calls == ["mode"]
     await c.async_stop()
     api.calls.clear()
-    api.on_late_set_mode()  # entry unloaded: nothing
+    api.on_late_set_mode(PASSIVE)  # entry unloaded: nothing
     await hass.async_block_till_done(wait_background_tasks=True)
     assert api.calls == []

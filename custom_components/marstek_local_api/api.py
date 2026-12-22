@@ -187,11 +187,12 @@ class MarstekUDPClient:
         self._closed = False
         self._command_stats: dict[str, dict[str, Any]] = {}
         self._msg_id_counter = 0
-        # id -> [method, answered, finished] of the last commands.
+        # id -> [method, answered, finished, params] of the last commands.
         self._recent_ids: OrderedDict[int, list] = OrderedDict()
         # Called when ES.SetMode is answered after it failed (mode applied
         # although the caller was told "no answer").
-        self.on_late_set_mode: Callable[[], None] | None = None
+        # Receives the mode configuration of that ES.SetMode.
+        self.on_late_set_mode: Callable[[dict], None] | None = None
 
         # Per-client temporary handlers (used by send_command response wait
         # and by discover_devices). With per-entry sockets and the command
@@ -440,7 +441,7 @@ class MarstekUDPClient:
         entry = self._recent_ids.get(message.get("id"))
         if entry is None:
             return
-        method, answered, finished = entry
+        method, answered, finished, params = entry
         if answered:
             self._stats(method)["duplicate_responses"] += 1
             return
@@ -454,12 +455,12 @@ class MarstekUDPClient:
                 "the battery may have applied the mode", method, self.host,
             )
             if self.on_late_set_mode is not None:
-                self.on_late_set_mode()
+                self.on_late_set_mode(params.get("config") or {})
 
-    def _remember_id(self, msg_id: int, method: str) -> list:
+    def _remember_id(self, msg_id: int, method: str, params: dict) -> list:
         """Keep the id of a command to recognise its duplicate and late answers."""
         self._recent_ids.pop(msg_id, None)
-        entry = self._recent_ids[msg_id] = [method, False, False]
+        entry = self._recent_ids[msg_id] = [method, False, False, params]
         while len(self._recent_ids) > _RECENT_IDS:
             self._recent_ids.popitem(last=False)
         return entry
@@ -549,7 +550,7 @@ class MarstekUDPClient:
         self._msg_id_counter = self._msg_id_counter % (MAX_MSG_ID - 1) + 1
         msg_id = self._msg_id_counter
         payload_str = json.dumps({"id": msg_id, "method": method, "params": params})
-        recent = self._remember_id(msg_id, method)
+        recent = self._remember_id(msg_id, method, params)
 
         response_event = asyncio.Event()
         response_data: dict[str, Any] = {}

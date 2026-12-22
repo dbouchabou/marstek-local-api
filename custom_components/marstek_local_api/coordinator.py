@@ -1010,8 +1010,14 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     # ---- own clock -------------------------------------------------------
 
     @callback
-    def _on_late_set_mode(self) -> None:
-        """Read the mode back after a late answer to ES.SetMode (not once stopped)."""
+    def _on_late_set_mode(self, config: dict[str, Any]) -> None:
+        """ES.SetMode answered after it failed: the command took effect.
+
+        Remembered as the last command (the mode read next is commanded),
+        then the mode is read back (not once stopped, nor with poll_mode off).
+        """
+        self._remember_command(config)
+        self._mode_unconfirmed = True
         if not self.poll_mode:
             return
         self._async_spawn(self.async_poll_mode(), "read-back after a late answer")

@@ -111,3 +111,21 @@ async def test_spontaneous_switch_seen_despite_frequent_commands(hass, setup, ca
     assert events[0].data["commanded"] is False
     assert events[0].data["passive_expired"] is False
     assert "Mode change not commanded by Home Assistant: aa Passive -> Auto" in caplog.text
+
+
+async def test_late_answer_to_set_mode_is_a_commanded_change(hass, setup):
+    """The battery applied a mode change reported "did not answer": the
+    change read next is attributed to that command, not to the app."""
+    import pytest
+    from homeassistant.exceptions import HomeAssistantError
+
+    api, c, events = setup
+    api.set_result = None  # no answer in time
+    passive = {"mode": "Passive", "passive_cfg": {"power": -800, "cd_time": 600}}
+    with pytest.raises(HomeAssistantError, match="did not answer"):
+        await c.async_set_mode(passive)
+    api.values["mode"] = {"mode": "Passive"}  # it was applied
+    api.on_late_set_mode(passive)  # the late answer arrives
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert [(e.data["to_mode"], e.data["commanded"], e.data["last_command_mode"])
+            for e in events] == [("Passive", True, "Passive")]
