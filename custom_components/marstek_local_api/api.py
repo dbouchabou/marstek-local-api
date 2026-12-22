@@ -67,6 +67,12 @@ _LOGGER = logging.getLogger(__name__)
 # Message ids of the last commands, kept to recognise their late duplicates.
 _RECENT_IDS = 32
 
+# Time of the last frame sent to each battery address, shared by every client
+# of this module: a client created by a reload keeps the 2 s gap after the
+# last frame of the client it replaces. Bounded (oldest addresses dropped).
+_LAST_FRAME_AT: OrderedDict[str, float] = OrderedDict()
+_LAST_FRAME_HOSTS = 64
+
 
 def _now() -> float:
     """Monotonic time of the event loop (replaced by tests: simulated time)."""
@@ -202,7 +208,6 @@ class MarstekUDPClient:
         # Serialization
         self._command_lock = asyncio.Lock()
         self._last_command_at: float | None = None  # end of the last command
-        self._last_frame_at: float | None = None  # last frame sent
         self.request_delay = max(0.0, request_delay)
 
         # Circuit breaker (3-state: closed / open / half-open).
@@ -465,6 +470,16 @@ class MarstekUDPClient:
             self._recent_ids.popitem(last=False)
         return entry
 
+    def _note_frame(self) -> float:
+        """Remember the time of a frame sent to this battery (all clients)."""
+        sent_at = _now()
+        if self.host:
+            _LAST_FRAME_AT.pop(self.host, None)
+            _LAST_FRAME_AT[self.host] = sent_at
+            while len(_LAST_FRAME_AT) > _LAST_FRAME_HOSTS:
+                _LAST_FRAME_AT.popitem(last=False)
+        return sent_at
+
     async def _pace(self, method: str) -> None:
         """Wait before the first frame of a command.
 
@@ -476,8 +491,9 @@ class MarstekUDPClient:
         wait = 0.0
         if self.request_delay > 0 and self._last_command_at is not None:
             wait = self.request_delay - (now - self._last_command_at)
-        if self._last_frame_at is not None:
-            wait = max(wait, RESEND_INTERVAL - (now - self._last_frame_at))
+        last_frame = _LAST_FRAME_AT.get(self.host) if self.host else None
+        if last_frame is not None:
+            wait = max(wait, RESEND_INTERVAL - (now - last_frame))
         if wait > 0:
             _LOGGER.debug(
                 "Pacing %s: waiting %.2fs (request_delay=%.2fs host=%s)",
@@ -584,8 +600,8 @@ class MarstekUDPClient:
                             self.host, self.remote_port, payload_str,
                         )
                         await self._send_to_host(payload_str)
-                        self._last_frame_at = _now()
-                        first_sent = first_sent if first_sent is not None else self._last_frame_at
+                        sent_at = self._note_frame()
+                        first_sent = first_sent if first_sent is not None else sent_at
                         frames += 1
                         window_frames += 1
                         remaining = deadline - _now()

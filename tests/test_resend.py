@@ -351,3 +351,15 @@ async def test_resends_on_the_real_event_loop(monkeypatch):
     # The next command keeps the minimum gap after the last frame.
     await client.send_command("ES.GetStatus", timeout=0.01)
     assert len(sent) == 4 and sent[3] - sent[2] >= 0.045
+
+
+async def test_two_seconds_after_the_last_frame_of_the_previous_client(battery, vtime):
+    """Reload: the new client of a battery waits 2 s after the old client's last frame."""
+    old, old_transports = battery(lambda f, m, t: [ok(m)])
+    await old.send_command("ES.GetMode")  # frame at 0, answered
+    await old.disconnect()
+    vtime.now += 1.0  # the reload takes 1 s
+    new, new_transports = battery(lambda f, m, t: [ok(m)])
+    await new.send_command("Marstek.GetDevice")
+    first = new_transports[-1].sent[0][0] - vtime.START
+    assert first == 2  # not 1 s after the previous frame

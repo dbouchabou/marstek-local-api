@@ -91,3 +91,12 @@ def vtime(monkeypatch):
     monkeypatch.setattr(api, "_sleep", fake.sleep)
     monkeypatch.setattr(api, "_wait", fake.wait)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _fresh_frame_times():
+    """The last frame per battery address is module state: one per test."""
+    frames = getattr(api, "_LAST_FRAME_AT", {})
+    frames.clear()
+    yield
+    frames.clear()
