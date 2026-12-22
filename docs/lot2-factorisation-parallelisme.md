@@ -28,8 +28,10 @@ Objectif : un seul chemin de code, « une batterie » = cas particulier « liste
 - `__init__.py` : un seul chemin d'installation. Une entrée à une batterie (`entry.data` avec `host`) est
   convertie en mémoire en liste d'un appareil (même clé `ble_mac`/`wifi_mac`, même nom, même firmware) ;
   l'entrée multi-batteries garde sa liste. Un seul type de coordinateur système, qu'il y ait une ou plusieurs
-  batteries. Les entités système (agrégats « Marstek System ») ne sont créées que s'il y a au moins 2
-  batteries (comportement actuel).
+  batteries. Les entités système (agrégats « Marstek System ») ne sont créées que pour une entrée
+  multi-batteries (clé `devices`), quel que soit le nombre de batteries de sa liste — y compris une
+  liste réduite à une batterie (comportement actuel, figé par `tests/test_identities.py`) ; jamais pour
+  une entrée à une batterie (`host` au premier niveau).
 - Plates-formes `sensor`, `binary_sensor`, `button` : une seule classe d'entité de batterie par plate-forme
   (plus de doublon « single » / « multi-device »), dérivée d'une base commune dans `entity.py` qui porte :
   le `DeviceInfo` (construit à un seul endroit), `has_entity_name`, l'`unique_id` `{mac}_{key}`, la déclaration

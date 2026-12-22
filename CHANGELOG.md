@@ -4,6 +4,24 @@ Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Ma
 version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [Lot 2 — en cours]
+
+Spécification : `docs/lot2-factorisation-parallelisme.md`.
+
+### Modifié (fonction E — factorisation)
+- Un seul chemin de code : une entrée à une batterie est traitée en mémoire comme une liste d'une
+  batterie (pas de migration des données de l'entrée), un seul coordinateur système, une seule classe
+  d'entité par plate-forme, un seul résolveur de batterie pour les services. `unique_id`, `entity_id`,
+  noms et identifiants d'appareils inchangés (figés par `tests/test_identities.py`).
+- Chaque entité de batterie écoute sa batterie : une commande de mode ou une relecture ne rafraîchit
+  plus que les entités de cette batterie (et les agrégats). Moment des relevés inchangé.
+- Diagnostics : un instantané par batterie avec l'état du disjoncteur, l'âge de la dernière lecture de
+  chaque catégorie et la cadence mesurée ; adresses MAC, IP, passerelle, DNS, SSID et titre masqués.
+- Entrée à une batterie : compteurs de la batterie (anti-recul) conservés au redémarrage et contrôle
+  d'identité (réparation si une autre batterie répond à l'adresse), comme pour les entrées multiples.
+- Modernisation : `entry.runtime_data`, descriptions d'entités figées, `config_entry` passé aux
+  coordinateurs, `DhcpServiceInfo` depuis `helpers.service_info.dhcp`, code mort retiré.
+
 ## [Lot 1 — corrections sûres] — 22/12/2026
 
 Déployé le 22/12/2026 à 14 h 45 sur l'installation de référence (Home Assistant 2026.12.2,
