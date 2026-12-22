@@ -63,7 +63,7 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         name="Reachable",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
         entity_category=EntityCategory.DIAGNOSTIC,
-        coordinator_fn=lambda coordinator: coordinator.is_reachable,
+        coordinator_fn=lambda coordinator: coordinator.reachable_state,
         attributes_fn=lambda coordinator: {
             "seconds_since_last_message": coordinator.seconds_since_last_message(),
             "circuit_breaker": coordinator.api.breaker_state,

@@ -103,6 +103,15 @@ class FakeApi:
             return "closed"
         return "half_open" if self.is_available else "open"
 
+    def silence(self, silent: bool = True) -> None:
+        """The battery stops (or resumes) answering anything."""
+        for name in ("device", "es", "bat", "em", "mode"):
+            if silent:
+                self.values[f"_{name}"] = self.values[name]
+                self.values[name] = None
+            else:
+                self.values[name] = self.values.pop(f"_{name}")
+
     def _answered(self, ok: bool) -> None:
         if ok:
             self.consecutive_failures = 0
@@ -193,6 +202,7 @@ class FakeClient(FakeApi):
     instances: list["FakeClient"] = []
     answers: dict[str, dict] = {}
     gates_at_start: dict[str, str] = {}  # host -> read that never answers
+    silent_at_start: set[str] = set()  # hosts that answer nothing
 
     def __init__(self, hass, host=None, remote_port=30000, **_kwargs):
         super().__init__(device=dict(FakeClient.answers[host]))
@@ -200,6 +210,8 @@ class FakeClient(FakeApi):
         self.disconnected = False
         if host in FakeClient.gates_at_start:
             self.gates[FakeClient.gates_at_start[host]] = asyncio.Event()
+        if host in FakeClient.silent_at_start:
+            self.silence()
         FakeClient.instances.append(self)
 
     async def connect(self):

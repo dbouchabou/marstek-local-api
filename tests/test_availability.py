@@ -22,13 +22,7 @@ def _state(hass, platform, unique_id):
 
 
 def _silent(api, silent=True):
-    """The battery stops (or resumes) answering anything."""
-    for name in ("device", "es", "bat", "em", "mode"):
-        if silent:
-            api.values[f"_{name}"] = api.values[name]
-            api.values[name] = None
-        else:
-            api.values[name] = api.values.pop(f"_{name}")
+    api.silence(silent)
 
 
 async def test_reachable_off_after_missed_polls_then_on_at_first_answer(full_hass, clock):
@@ -178,3 +172,47 @@ async def test_breaker_open_entities_unavailable_on_time_then_back(full_hass, cl
     assert api.calls == []
     await clock.advance(120)  # 1200 s: probe answered, breaker closed
     assert api.breaker_state == "closed" and _state(hass, *soc).state == "26.0"
+
+
+def _record(hass, platform, unique_id):
+    from homeassistant.core import callback
+
+    entity_id = er.async_get(hass).async_get_entity_id(platform, DOMAIN, unique_id)
+    states = [hass.states.get(entity_id).state]
+
+    @callback
+    def record(event):
+        new = event.data["new_state"]
+        if event.data["entity_id"] == entity_id and new and new.state != states[-1]:
+            states.append(new.state)  # state changes only, not attribute ones
+
+    hass.bus.async_listen("state_changed", record)
+    return states
+
+
+async def test_reachable_unknown_at_start_never_off_before_the_threshold(full_hass, clock):
+    hass = full_hass
+    entry = await setup_entry(hass, ONE)
+    reachable = ("binary_sensor", "bc2a33000001_reachable")
+    # Restart, the battery answering a few seconds later.
+    FakeClient.gates_at_start = {"192.0.2.1": "device"}
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await clock.advance(0)
+    states = _record(hass, *reachable)
+    FakeClient.instances[-1].gates["device"].set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert states == ["unknown", "on"]
+
+
+async def test_reachable_silent_at_start_off_once_late(full_hass, clock):
+    hass = full_hass
+    entry = await setup_entry(hass, ONE)
+    reachable = ("binary_sensor", "bc2a33000001_reachable")
+    FakeClient.silent_at_start = {"192.0.2.1"}  # silent after the restart
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    states = _record(hass, *reachable)
+    await clock.advance(240)  # 240 s < 2.5 x 120 s since the start
+    assert states[-1] == "unknown"
+    await clock.advance(120)  # 360 s: late, off
+    assert states == ["unknown", "off"]

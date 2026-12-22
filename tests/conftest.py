@@ -69,6 +69,7 @@ async def full_hass(tmp_path, monkeypatch):
     FakeClient.instances = []
     FakeClient.answers = {}
     FakeClient.gates_at_start = {}
+    FakeClient.silent_at_start = set()
     for module in (co, integration):
         monkeypatch.setattr(module, "MarstekUDPClient", FakeClient, raising=False)
     yield instance

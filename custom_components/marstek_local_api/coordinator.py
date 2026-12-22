@@ -516,6 +516,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._unsub_clock: CALLBACK_TYPE | None = None
         self._stopped = False  # set by async_stop: no poll, task or publication after
         self._next_poll_at: float | None = None  # next due time of the clock
+        self._clock_started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
         self._category_users: dict[str, int] = {}
 
@@ -657,6 +658,20 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     def is_reachable(self) -> bool:
         """Last successful answer younger than STALENESS_MISSED_POLLS + 0.5 polls."""
         return self._recent(self.last_message_timestamp, self.poll_period)
+
+    @property
+    def reachable_state(self) -> bool | None:
+        """Value of the "Reachable" sensor: None (unknown) at start.
+
+        Unknown until the battery answered once since the clock started, or
+        until it is late by the reachability threshold: a restart must not
+        show "not reachable" for the few seconds before the first answer.
+        """
+        if self.answered_since_start:
+            return self.is_reachable
+        if self._clock_started_at is None or self._recent(self._clock_started_at, self.poll_period):
+            return None
+        return False
 
     @property
     def answered_since_start(self) -> bool:
@@ -1008,6 +1023,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         The first poll runs in the background: setup never waits for a
         battery, and a silent battery keeps being polled (circuit breaker).
         """
+        self._clock_started_at = time.time()
         self._unsub_clock = async_track_time_interval(
             self.hass,
             self._async_on_clock,
