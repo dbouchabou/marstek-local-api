@@ -125,7 +125,7 @@ async def test_late_answer_to_set_mode_is_a_commanded_change(hass, setup):
     with pytest.raises(HomeAssistantError, match="did not answer"):
         await c.async_set_mode(passive)
     api.values["mode"] = {"mode": "Passive"}  # it was applied
-    api.on_late_set_mode(passive)  # the late answer arrives
+    api.on_late_set_mode(passive, True)  # the late answer arrives
     await hass.async_block_till_done(wait_background_tasks=True)
     assert [(e.data["to_mode"], e.data["commanded"], e.data["last_command_mode"])
             for e in events] == [("Passive", True, "Passive")]
@@ -144,3 +144,30 @@ async def test_unconfirmed_command_too_old_is_not_commanded(hass, setup):
     api.values["mode"] = {"mode": "Auto"}
     await _read_mode(hass, c)
     assert [(e.data["to_mode"], e.data["commanded"]) for e in events] == [("Auto", False)]
+
+
+
+async def test_late_refusal_is_not_a_command(hass, setup):
+    """The battery refused, late: reachable again, but no command remembered."""
+    api, c, events = setup
+    c.last_message_timestamp -= 3600
+    api.calls.clear()
+    c._on_late_set_mode({"mode": "Passive", "passive_cfg": {}}, False)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert c._last_command is None and not c._mode_unconfirmed
+    assert c.is_reachable
+    assert api.calls == []  # no read-back
+
+
+async def test_error_answer_to_a_mode_change_is_a_refusal(hass, setup):
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.marstek_local_api.api import MarstekResponseError
+
+    api, c, events = setup
+    c.last_message_timestamp -= 3600
+    api.set_result = MarstekResponseError("API error -32603: busy")
+    with pytest.raises(HomeAssistantError, match="refused") as err:
+        await c.async_set_mode({"mode": "Auto", "auto_cfg": {"enable": 1}})
+    assert "did not answer" not in str(err.value)
+    assert c.is_reachable  # an error answer is an answer

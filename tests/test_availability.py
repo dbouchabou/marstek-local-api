@@ -281,5 +281,5 @@ async def test_answer_to_a_mode_command_makes_the_battery_reachable(full_hass, c
     assert _state(hass, "sensor", "bc2a33000001_last_message_received").state == "0"
     await clock.advance(360)
     assert _state(hass, *reachable).state == "off"
-    battery._on_late_set_mode({"mode": "Auto"})  # a late answer is an answer too
+    battery._on_late_set_mode({"mode": "Auto"}, True)  # a late answer is an answer too
     assert _state(hass, *reachable).state == "on"

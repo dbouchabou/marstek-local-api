@@ -195,6 +195,6 @@ async def test_poll_mode_off_no_read_back_at_all(hass):
     await run(c)
     api.calls.clear()
     await c.async_set_mode(PASSIVE)  # mode differs from any read: would read back
-    api.on_late_set_mode(PASSIVE)  # late answer to an earlier SetMode
+    api.on_late_set_mode(PASSIVE, True)  # late answer to an earlier SetMode
     await hass.async_block_till_done(wait_background_tasks=True)
     assert api.calls == []

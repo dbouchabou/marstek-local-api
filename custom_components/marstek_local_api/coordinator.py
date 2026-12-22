@@ -18,7 +18,12 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import MarstekAPIError, MarstekClientClosed, MarstekUDPClient
+from .api import (
+    MarstekAPIError,
+    MarstekClientClosed,
+    MarstekResponseError,
+    MarstekUDPClient,
+)
 from .compatibility import CompatibilityMatrix
 from .const import (
     BATTERY_STATE_CHARGING,
@@ -1004,6 +1009,12 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return
         self._async_spawn(self.async_poll_mode(), "mode read-back")
 
+    def _refused(self, target: Any, mode: str | None, detail: str = "") -> None:
+        """The battery answered but refused the mode: reachable, then raise."""
+        self._answered()
+        self._publish()
+        raise HomeAssistantError(f"Battery {target} refused the change to {mode} mode{detail}")
+
     async def async_set_mode(self, config: dict[str, Any], read_back: bool = True) -> None:
         """Change the operating mode: the single path for buttons and services.
 
@@ -1015,6 +1026,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         target = self.device_id or self.api.host
         try:
             accepted = await self.api.set_es_mode(config)
+        except MarstekResponseError as err:  # an answer: a refusal
+            self._refused(target, mode, f": {err}")
         except MarstekClientClosed as err:
             raise HomeAssistantError(
                 f"{self.name}: the Marstek integration is reloading or stopping, "
@@ -1028,13 +1041,10 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             raise HomeAssistantError(
                 f"Battery {target} could not be reached for the change to {mode} mode: {err}"
             ) from err
+        if not accepted:
+            self._refused(target, mode)
         # An answer (accepted or refused) shows the battery reachable at once.
         self._answered()
-        if not accepted:
-            self._publish()
-            raise HomeAssistantError(
-                f"Battery {target} refused the change to {mode} mode"
-            )
 
         _LOGGER.info("%s: mode change to %s accepted", self.name, mode)
         self._remember_command(config)
@@ -1051,17 +1061,19 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     # ---- own clock -------------------------------------------------------
 
     @callback
-    def _on_late_set_mode(self, config: dict[str, Any]) -> None:
-        """ES.SetMode answered after it failed: the command took effect.
+    def _on_late_set_mode(self, config: dict[str, Any], applied: bool) -> None:
+        """ES.SetMode answered after it failed: the battery is reachable.
 
-        Remembered as the last command (the mode read next is commanded),
-        then the mode is read back (not once stopped, nor with poll_mode off).
+        Applied: remembered as the last command (the mode read next is
+        commanded), then the mode is read back (not once stopped, nor with
+        poll_mode off). Refused: nothing more.
         """
-        self._remember_command(config)
-        self._mode_unconfirmed = True
         self._answered()
+        if applied:
+            self._remember_command(config)
+            self._mode_unconfirmed = True
         self._publish()
-        if not self.poll_mode:
+        if not applied or not self.poll_mode:
             return
         self._async_spawn(self.async_poll_mode(), "read-back after a late answer")
 

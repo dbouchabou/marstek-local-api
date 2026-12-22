@@ -197,8 +197,9 @@ class MarstekUDPClient:
         self._recent_ids: OrderedDict[int, list] = OrderedDict()
         # Called when ES.SetMode is answered after it failed (mode applied
         # although the caller was told "no answer").
-        # Receives the mode configuration of that ES.SetMode.
-        self.on_late_set_mode: Callable[[dict], None] | None = None
+        # Receives the mode configuration of that ES.SetMode and whether the
+        # battery applied it (False: refused).
+        self.on_late_set_mode: Callable[[dict, bool], None] | None = None
 
         # Per-client temporary handlers (used by send_command response wait
         # and by discover_devices). With per-entry sockets and the command
@@ -439,9 +440,9 @@ class MarstekUDPClient:
 
         Covers resent frames answered twice and answers arriving after the
         command ended, during the next one (its handler ignores other ids).
-        A late answer to ES.SetMode means the battery applied the mode
-        although the caller was told it did not answer: logged, and the
-        owner is told (it reads the mode back).
+        A late answer to ES.SetMode is logged and the owner is told whether
+        the battery applied the mode (caller told "did not answer") or
+        refused it (``set_result`` false or an error).
         """
         entry = self._recent_ids.get(message.get("id"))
         if entry is None:
@@ -455,12 +456,16 @@ class MarstekUDPClient:
             return
         self._stats(method)["late_responses"] += 1
         if method == METHOD_ES_SET_MODE:
+            applied = "error" not in message and bool(
+                (message.get("result") or {}).get("set_result")
+            )
             _LOGGER.info(
-                "Late answer to %s from %s after the command failed: "
-                "the battery may have applied the mode", method, self.host,
+                "Late %s to %s from %s after the command failed: the battery %s the mode",
+                "answer" if applied else "refusal", method, self.host,
+                "applied" if applied else "refused",
             )
             if self.on_late_set_mode is not None:
-                self.on_late_set_mode(params.get("config") or {})
+                self.on_late_set_mode(params.get("config") or {}, applied)
 
     def _remember_id(self, msg_id: int, method: str, params: dict) -> list:
         """Keep the id of a command to recognise its duplicate and late answers."""
@@ -619,7 +624,7 @@ class MarstekUDPClient:
                             latency=None, timeout=False,
                             error=error_msg, error_code=error_code, resends=resends,
                         )
-                        raise MarstekAPIError(f"API error {error_code}: {error_msg}")
+                        raise MarstekResponseError(f"API error {error_code}: {error_msg}")
 
                     latency = _now() - first_sent
                     self._record_command_result(
@@ -947,3 +952,7 @@ class MarstekAPIError(Exception):
 
 class MarstekClientClosed(MarstekAPIError):
     """The client was closed (entry reloading or stopping): nothing more is sent."""
+
+
+class MarstekResponseError(MarstekAPIError):
+    """The battery answered with a JSON-RPC error (it did answer)."""

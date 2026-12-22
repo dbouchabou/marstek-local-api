@@ -273,7 +273,7 @@ async def test_late_answer_to_a_failed_mode_change(battery, caplog):
     """SetMode answered after it failed: counted as late (not duplicate), logged, owner told."""
     client, transports = battery(never)
     told = []
-    client.on_late_set_mode = told.append
+    client.on_late_set_mode = lambda config, applied: told.append((config, applied))
     with pytest.raises(MarstekAPIError, match="No answer"):
         await client.set_es_mode({"mode": "Passive"})
     late = json.dumps(ok(transports[0].sent[-1][1], {"set_result": True})).encode()
@@ -282,7 +282,7 @@ async def test_late_answer_to_a_failed_mode_change(battery, caplog):
         await client._handle_message(late, (HOST, 30000))  # and its duplicate
     stats = client.get_command_stats("ES.SetMode")
     assert stats["late_responses"] == 1 and stats["duplicate_responses"] == 1
-    assert told == [{"mode": "Passive"}]  # the configuration of that command
+    assert told == [({"mode": "Passive"}, True)]  # that command's configuration, applied
     assert "Late answer to ES.SetMode" in caplog.text
     assert _command_diagnostics("x", stats)["x_late_total"] == 1
 
@@ -290,7 +290,7 @@ async def test_late_answer_to_a_failed_mode_change(battery, caplog):
 async def test_late_answer_to_a_read_only_counted(battery, caplog):
     client, transports = battery(never)
     told = []
-    client.on_late_set_mode = told.append
+    client.on_late_set_mode = lambda config, applied: told.append((config, applied))
     await client.send_command("ES.GetStatus")
     late = json.dumps(ok(transports[0].sent[-1][1])).encode()
     await client._handle_message(late, (HOST, 30000))
@@ -363,3 +363,33 @@ async def test_two_seconds_after_the_last_frame_of_the_previous_client(battery, 
     await new.send_command("Marstek.GetDevice")
     first = new_transports[-1].sent[0][0] - vtime.START
     assert first == 2  # not 1 s after the previous frame
+
+
+
+@pytest.mark.parametrize("answer", [
+    {"result": {"set_result": False}},
+    {"error": {"code": -32602, "message": "bad params"}},
+])
+async def test_late_refusal_of_a_mode_change(battery, caplog, answer):
+    """A late answer that refuses the mode: counted late, logged, owner told "refused"."""
+    client, transports = battery(never)
+    told = []
+    client.on_late_set_mode = lambda config, applied: told.append((config, applied))
+    with pytest.raises(MarstekAPIError, match="No answer"):
+        await client.set_es_mode({"mode": "Passive"})
+    late = {"id": transports[0].sent[-1][1]["id"], **answer}
+    with caplog.at_level("INFO"):
+        await client._handle_message(json.dumps(late).encode(), (HOST, 30000))
+    assert told == [({"mode": "Passive"}, False)]
+    assert client.get_command_stats("ES.SetMode")["late_responses"] == 1
+    assert "Late refusal" in caplog.text
+
+
+async def test_error_answer_raises_a_response_error(battery):
+    from custom_components.marstek_local_api.api import MarstekResponseError
+
+    client, _transports = battery(
+        lambda f, m, t: [{"id": m["id"], "error": {"code": -32603, "message": "busy"}}]
+    )
+    with pytest.raises(MarstekResponseError, match="-32603"):
+        await client.set_es_mode({"mode": "Auto"})
