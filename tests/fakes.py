@@ -281,13 +281,11 @@ def age(c, seconds, *categories):
         for category in categories or list(stamps):
             if category in stamps:
                 stamps[category] -= seconds
-    c._last_update_start -= seconds
 
 
 async def run(c):
-    """One polling cycle, as the multi-device coordinator does it."""
-    c.data = await c._async_update_data()
-    return c.data
+    """One poll of a battery then its publication (update_entity path)."""
+    return await c._async_update_data()
 
 
 async def setup_entry(

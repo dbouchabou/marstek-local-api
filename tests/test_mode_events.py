@@ -98,7 +98,6 @@ async def test_spontaneous_switch_seen_despite_frequent_commands(hass, setup, ca
         for stamps in (c.category_last_read, c.category_last_updated):
             for category in stamps:
                 stamps[category] -= 60
-        c._last_update_start -= 60
         await c.async_set_mode(passive)
     api.values["mode"] = {"mode": "Auto"}
     with caplog.at_level(logging.INFO):
