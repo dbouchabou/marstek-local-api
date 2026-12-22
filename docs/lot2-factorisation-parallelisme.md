@@ -97,6 +97,8 @@ aujourd'hui 6 s + pause + 2ᵉ envoi (≈ 8 s), et jusqu'à ~40 s pour un change
 - `ES.GetMode` lu à chaque relevé pour les batteries dont le firmware est ≥ `MODE_EVERY_CYCLE_MIN_FIRMWARE`
   (150) ; en dessous (Salon, 148, firmware signalé sensible à cette lecture), lecture inchangée (palier
   moyen, ~10 min). L'option `poll_mode` désactive toujours la lecture du mode.
+  Le firmware pris en compte est le dernier connu : après un retour 151 → 148, le mode reste lu à chaque
+  relevé jusqu'à la lecture suivante de `Marstek.GetDevice` (palier lent, ≤ 20 min).
 - `Bat.GetStatus` reste lu à chaque relevé (variante « +1 commande » de la liste).
 - La relecture conditionnelle après une commande (lot 1) reste ; quand le mode est lu à chaque cycle, la
   relecture n'a lieu que si le prochain relevé est à plus de 20 s.

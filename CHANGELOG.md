@@ -97,7 +97,14 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
   palier moyen (~10 min). L'option `poll_mode` désactive toujours la lecture du mode. Le firmware pris
   en compte est celui connu au moment du relevé : une mise à jour 148 → 151 bascule sans redémarrage.
 - Un retour spontané en Auto (application, cloud, firmware) est vu au relevé suivant (≤ 2 min au lieu de
-  ≤ 10 min), avec l'événement `marstek_local_api_mode_changed` et la ligne « Mode change not commanded ».
+  ≤ 10 min) si la batterie est encore en Auto à ce moment, avec l'événement
+  `marstek_local_api_mode_changed` et la ligne « Mode change not commanded » ; avec un contrôleur qui
+  renvoie Passif chaque minute, un épisode plus court peut passer entre deux relevés.
+- Un mode commandé reste attribué à Home Assistant à la première lecture qui suit la commande, même
+  au-delà de 120 s (relevé abandonné, relecture sautée) : plus de faux « non commandé ».
+- Option `poll_mode` désactivée : plus aucune relecture du mode, ni après une commande, ni après une
+  réponse tardive à `ES.SetMode`. Après un retour de firmware 151 → 148, le mode reste lu à chaque
+  relevé jusqu'à la lecture suivante de `Marstek.GetDevice` (≤ 20 min).
 - Relecture après une commande : toujours seulement si le mode commandé diffère du dernier mode lu, et,
   quand le mode est lu à chaque relevé, seulement si le prochain relevé de l'horloge de la batterie est
   dans plus de 20 s (`MODE_READ_BACK_MIN_DELAY`).

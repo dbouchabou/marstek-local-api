@@ -560,13 +560,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         return TIER_MULTIPLIERS[tier] * cycle
 
     def _category_due(self, category: str, now: float) -> bool:
-        """True when the last successful read of a category is too old.
+        """True when a category must be read in this poll.
 
-        A failed read leaves the category due, so it is retried at the
-        next cycle instead of one full tier period later. Only reads count:
-        the local state written after an accepted mode command must not
-        postpone ES.GetMode, or a controller commanding every minute would
-        hide a battery leaving the commanded mode by itself.
+        Every category not read since a pending sync request is due. The
+        mode is due at every poll from firmware MODE_EVERY_CYCLE_MIN_FIRMWARE
+        on (mode_every_cycle). Otherwise a category is due when its last
+        successful read is older than its tier period: a failed read leaves
+        it due, so it is retried at the next poll. Only reads count: the
+        local state written after an accepted mode command must not postpone
+        ES.GetMode, or a controller commanding every minute would hide a
+        battery leaving the commanded mode by itself.
         """
         if self._force_since is not None and (
             self.category_last_read.get(category, float("-inf")) <= self._force_since
