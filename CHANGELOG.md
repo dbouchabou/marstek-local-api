@@ -22,6 +22,29 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
 - Modernisation : `entry.runtime_data`, descriptions d'entités figées, `config_entry` passé aux
   coordinateurs, `DhcpServiceInfo` depuis `helpers.service_info.dhcp`, code mort retiré.
 
+### Modifié (fonction A — horloge et canal par batterie)
+- Chaque batterie a sa propre horloge à cadence fixe : un relevé toutes les `scan_interval` secondes,
+  de début à début. Si le relevé précédent n'est pas fini, l'échéance est sautée (journal DEBUG), jamais
+  empilée. Chaque batterie publie dès sa réponse ; une batterie lente ou muette ne retarde plus les
+  autres. Le coordinateur système ne relève plus rien : il recalcule les agrégats à chaque publication
+  d'une batterie, avec les dernières valeurs fraîches des autres.
+- Plus de départ décalé ni de délai aléatoire avant un relevé.
+- Démarrage : l'installation n'attend plus aucune batterie ; les entités sont créées tout de suite et
+  chaque batterie fait son premier relevé en tâche de fond (court : 5 s, un essai). Modèle et firmware
+  viennent de la configuration jusqu'au premier `Marstek.GetDevice`. Les compteurs sauvegardés sont
+  chargés avant toute publication.
+- Abandon rapide : si `ES.GetStatus` ne répond pas, le reste du relevé de cette batterie est abandonné
+  pour ce cycle.
+- `request_data_sync` : relevé complet immédiat de chaque batterie visée, en parallèle, sans décaler
+  les horloges. Demandé pendant un relevé, il le complète (toutes les catégories restantes) puis lance
+  un relevé complet aussitôt après.
+- Sauvegarde des compteurs : au plus une écriture par minute, jamais repoussée par les publications
+  (avant : après chaque cycle commun).
+- Diagnostics : cadence réelle mesurée par batterie de début à début des relevés de son horloge ;
+  la fraîcheur des valeurs suit la période de chaque batterie.
+- `homeassistant.update_entity` sur une entité de batterie relève cette batterie (disjoncteur respecté,
+  jamais deux relevés simultanés) et ne publie rien si un relevé est déjà en cours.
+
 ## [Lot 1 — corrections sûres] — 22/12/2026
 
 Déployé le 22/12/2026 à 14 h 45 sur l'installation de référence (Home Assistant 2026.12.2,
