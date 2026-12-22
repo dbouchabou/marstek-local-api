@@ -178,3 +178,25 @@ async def test_resend_statistics_in_diagnostics(battery):
     assert diagnostics["es_duplicate_total"] == 1
     assert diagnostics["es_last_latency"] == 2
     assert "bc2a33000001" not in json.dumps(client.get_all_command_stats())
+
+
+async def test_answer_during_the_pause_between_windows(battery):
+    """Late answer to the 1st window, received during the backoff: no 2nd window frame."""
+    holder = {}
+
+    def backoff(attempt):
+        transport = holder["transports"][0]
+        message = transport.sent[-1][1]
+        asyncio.get_running_loop().call_soon(
+            transport.protocol.datagram_received,
+            json.dumps(ok(message, {"set_result": True})).encode(), (HOST, 30000),
+        )
+        return 1.5
+
+    client, transports = battery(never)
+    holder.update(transports=transports)
+    client._compute_backoff_delay = backoff
+    assert await client.set_es_mode({"mode": "Auto"}) is True
+    assert transports[0].times() == [0, 2, 4, 6, 8, 10]  # nothing at 13.5 s
+    stats = client.get_command_stats("ES.SetMode")
+    assert stats["total_success"] == 1 and stats["total_resends"] == 5

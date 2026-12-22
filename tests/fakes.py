@@ -227,7 +227,8 @@ class VirtualTime:
 
     async def sleep(self, seconds: float) -> None:
         self.now += max(0.0, seconds)
-        await asyncio.sleep(0)
+        for _ in range(10):  # datagrams due during the pause are delivered
+            await asyncio.sleep(0)
 
     async def wait(self, event: asyncio.Event, timeout: float) -> bool:
         for _ in range(10):

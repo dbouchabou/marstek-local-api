@@ -534,6 +534,8 @@ class MarstekUDPClient:
                 window_frames = 0
                 try:
                     while True:
+                        if response_event.is_set():
+                            break  # answered during the pause between windows
                         _LOGGER.debug(
                             "Send (window %d/%d, frame %d) → %s:%s: %s",
                             attempt, attempt_limit, frames + 1,
@@ -549,7 +551,7 @@ class MarstekUDPClient:
                             break
                         if _now() >= deadline:
                             raise TimeoutError
-                    resends = window_frames - 1
+                    resends = max(0, window_frames - 1)
                     if "error" in response_data:
                         error = response_data["error"]
                         error_code = error.get("code")
