@@ -372,7 +372,7 @@ class MarstekUDPClient:
 
     def _raise_if_closed(self) -> None:
         if self._closed:
-            raise MarstekAPIError(f"UDP client for {self.host or 'broadcast'} is closed")
+            raise MarstekClientClosed(f"UDP client for {self.host or 'broadcast'} is closed")
 
     async def disconnect(self) -> None:
         """Close this client's UDP socket for good (no reopening)."""
@@ -943,3 +943,7 @@ class MarstekProtocol(asyncio.DatagramProtocol):
 
 class MarstekAPIError(Exception):
     """Exception raised when the Marstek device returns a JSON-RPC error."""
+
+
+class MarstekClientClosed(MarstekAPIError):
+    """The client was closed (entry reloading or stopping): nothing more is sent."""

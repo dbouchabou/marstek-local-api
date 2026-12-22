@@ -18,7 +18,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import MarstekAPIError, MarstekUDPClient
+from .api import MarstekAPIError, MarstekClientClosed, MarstekUDPClient
 from .compatibility import CompatibilityMatrix
 from .const import (
     BATTERY_STATE_CHARGING,
@@ -1015,6 +1015,11 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         target = self.device_id or self.api.host
         try:
             accepted = await self.api.set_es_mode(config)
+        except MarstekClientClosed as err:
+            raise HomeAssistantError(
+                f"{self.name}: the Marstek integration is reloading or stopping, "
+                f"change to {mode} mode not sent or not confirmed"
+            ) from err
         except MarstekAPIError as err:
             raise HomeAssistantError(
                 f"Battery {target} did not answer the change to {mode} mode: {err}"

@@ -222,3 +222,24 @@ async def test_late_answer_to_set_mode_reads_the_mode_back(hass):
     api.on_late_set_mode(PASSIVE)  # entry unloaded: nothing
     await hass.async_block_till_done(wait_background_tasks=True)
     assert api.calls == []
+
+
+async def test_command_during_a_reload_has_its_own_message(hass):
+    from custom_components.marstek_local_api.api import MarstekClientClosed
+
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    api.set_result = MarstekClientClosed("UDP client for 192.0.2.1 is closed")
+    with pytest.raises(HomeAssistantError, match="reloading or stopping") as err:
+        await c.async_set_mode(PASSIVE)
+    assert "did not answer" not in str(err.value)
+
+
+async def test_closed_client_raises_the_closed_error():
+    from custom_components.marstek_local_api.api import MarstekClientClosed, MarstekUDPClient
+
+    client = MarstekUDPClient(None, host="192.0.2.1")
+    await client.disconnect()
+    with pytest.raises(MarstekClientClosed):
+        await client.set_es_mode({"mode": "Auto"})
