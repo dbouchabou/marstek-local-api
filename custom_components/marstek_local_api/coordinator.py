@@ -422,26 +422,16 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             idx: int,
             mac: str,
             coordinator: MarstekDataUpdateCoordinator,
-        ) -> Any:
-            # Respect the circuit breaker: skip a battery that keeps timing
-            # out; the breaker lets one probe through every probe interval.
-            if not coordinator.api.is_available:
-                _LOGGER.debug(
-                    "Skipping update for %s: %d consecutive failures",
-                    mac, coordinator.api.consecutive_failures,
-                )
-                return coordinator.data
-
+        ) -> None:
             try:
                 offset = idx * stagger_step + random.uniform(0, 0.5)
                 if offset > 0:
                     await asyncio.sleep(offset)
-                data = await coordinator._async_update_data()
-                coordinator.data = data
-                return data
-            except Exception as err:
+                # The battery's own polling path (breaker, no overlap); the
+                # publication waits for the end of the cycle (below).
+                await coordinator.async_poll()
+            except Exception as err:  # noqa: BLE001
                 _LOGGER.error("Error updating device %s: %s", mac, err)
-                return coordinator.data
 
         await asyncio.gather(
             *(update_device(idx, mac, coord) for idx, (mac, coord) in enumerate(coordinators_items)),
@@ -513,6 +503,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self.category_last_updated: dict[str, float] = {}
         self.category_last_read: dict[str, float] = {}
         self._force_full_poll = False
+        self._full_poll = False  # the running poll reads every category
+        self._poll_lock = asyncio.Lock()
         self._category_users: dict[str, int] = {}
 
         options = config_entry.options if config_entry is not None else {}
@@ -568,7 +560,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         postpone ES.GetMode, or a controller commanding every minute would
         hide a battery leaving the commanded mode by itself.
         """
-        if self._force_full_poll:
+        if self._full_poll:
             return True
         last = self.category_last_read.get(category)
         if last is None:
@@ -926,6 +918,43 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             self.schedule_mode_read_back(mode)
 
     async def _async_update_data(self) -> dict[str, Any]:
+        """Refresh of this coordinator (update_entity): poll, then the system.
+
+        Same path as the system cycle (async_poll); the system recomputes
+        its aggregates from the new values. Listeners of this battery are
+        notified by DataUpdateCoordinator with the returned data.
+        """
+        await self.async_poll()
+        if self._publisher is not None:
+            self._publisher()
+        return self.data
+
+    async def async_poll(self) -> bool:
+        """Poll this battery once: the only way its data is read.
+
+        Skipped (False) while the circuit breaker is open (it lets one probe
+        through every probe interval) or while a poll of this battery is
+        running: two polls never overlap. Publishes nothing.
+        """
+        if not self.api.is_available:
+            _LOGGER.debug(
+                "Skipping update for %s: %d consecutive failures",
+                self.device_id, self.api.consecutive_failures,
+            )
+            return False
+        if self._poll_lock.locked():
+            _LOGGER.debug("%s: poll already running, not started again", self.name)
+            return False
+        async with self._poll_lock:
+            # A sync requested during this poll applies to the next one.
+            self._full_poll, self._force_full_poll = self._force_full_poll, False
+            try:
+                self.data = await self._poll()
+            finally:
+                self._full_poll = False
+        return True
+
+    async def _poll(self) -> dict[str, Any]:
         """Fetch data from the API with time-based polling tiers.
 
         Inter-command spacing is handled by MarstekUDPClient's request_delay
@@ -1016,8 +1045,6 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 raise UpdateFailed(f"Unexpected error: {err}") from err
             _LOGGER.error("Unexpected error during update, keeping old values: %s", err, exc_info=True)
             return self.data if self.data else {}
-        finally:
-            self._force_full_poll = False
 
 
 def _command_diagnostics(prefix: str, stats: dict[str, Any] | None) -> dict[str, Any]:

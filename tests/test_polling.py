@@ -1,4 +1,6 @@
 """Polling schedule: failed reads retried, force_full_poll, on-demand categories."""
+import asyncio
+
 from custom_components.marstek_local_api import binary_sensor as bs
 from custom_components.marstek_local_api import sensor as se
 from fakes import FakeApi, make, run
@@ -134,3 +136,20 @@ async def test_read_back_only_when_mode_changes(hass):
     await c.async_set_mode(PASSIVE)
     await hass.async_block_till_done()
     assert api.calls == []
+
+
+async def test_sync_requested_during_a_poll_applies_to_the_next(hass):
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    _age(c, 120)
+    gate = api.gates["es"] = asyncio.Event()
+    poll = asyncio.create_task(run(c))
+    await asyncio.sleep(0)
+    c.force_full_poll()  # e.g. request_data_sync while the poll waits
+    gate.set()
+    await poll
+    api.calls.clear()
+    _age(c, 120)
+    await run(c)
+    assert api.calls == ["es", "bat", "em", "mode", "device"]

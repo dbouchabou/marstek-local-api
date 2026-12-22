@@ -1,4 +1,5 @@
 """Lot 2, function E: one code path for one battery or several."""
+import asyncio
 import json
 
 import pytest
@@ -141,3 +142,50 @@ async def test_diagnostics_masked(full_hass):
     assert battery["target_interval"] == 120
     assert "measured_interval" in battery
     assert diagnostics["system"]["aggregates"]["fresh_devices"] == 3
+
+
+async def _update_entity(hass, entity_id):
+    """homeassistant.update_entity, failing instead of hanging."""
+    await asyncio.wait_for(
+        hass.services.async_call(
+            "homeassistant", "update_entity", {"entity_id": entity_id}, blocking=True
+        ),
+        timeout=2,
+    )
+
+
+async def test_update_entity_respects_breaker(full_hass):
+    hass = full_hass
+    await setup_entry(hass, THREE)
+    api = FakeClient.instances[0]
+    api.is_available = False  # breaker open
+    api.calls.clear()
+    await _update_entity(hass, _entity_id(hass, "sensor", "bc2a33000001_battery_soc"))
+    assert api.calls == []
+
+
+async def test_update_entity_recomputes_system(full_hass):
+    hass = full_hass
+    await setup_entry(hass, THREE)
+    total = _entity_id(hass, "sensor", "bc2a33000001_bc2a33000002_bc2a33000003_system_total_grid_power")
+    assert hass.states.get(total).state == "936.0"  # 3 x 312 W
+    FakeClient.instances[0].values["es"]["ongrid_power"] = 1000
+    await _update_entity(hass, _entity_id(hass, "sensor", "bc2a33000001_battery_soc"))
+    assert hass.states.get(total).state == "1624.0"
+    assert hass.states.get(_entity_id(hass, "sensor", "bc2a33000001_grid_power")).state == "1000.0"
+
+
+async def test_no_overlapping_polls_of_one_battery(full_hass):
+    hass = full_hass
+    entry = await setup_entry(hass, THREE)
+    api = FakeClient.instances[0]
+    api.calls.clear()
+    gate = api.gates["es"] = asyncio.Event()
+    cycle = hass.async_create_task(entry.runtime_data.coordinator.async_refresh())
+    while "es" not in api.calls:
+        await asyncio.sleep(0)
+    # A refresh of the same battery during the cycle's poll is not started.
+    await _update_entity(hass, _entity_id(hass, "sensor", "bc2a33000001_battery_soc"))
+    gate.set()
+    await cycle
+    assert api.calls.count("es") == 1
