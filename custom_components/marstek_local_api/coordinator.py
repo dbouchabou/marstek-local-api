@@ -520,7 +520,11 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             firmware_version=self.firmware_version,
         )
 
-        super().__init__(hass, _LOGGER, config_entry=config_entry, name=name)
+        # always_update False: publications go through _publish only (a
+        # refresh returns the same cache object, so it notifies nothing).
+        super().__init__(
+            hass, _LOGGER, config_entry=config_entry, name=name, always_update=False,
+        )
 
     # ---- timing ------------------------------------------------------------
 
@@ -767,15 +771,11 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """Also notify another coordinator on each publication (the system)."""
         self._publisher = publisher
 
-    def async_notify(self) -> None:
-        """Notify this battery's entities of the current cache."""
-        self.async_set_updated_data(self.data)
-
     def _publish(self) -> None:
         """Notify this battery's entities, then the system, without polling."""
         if self._stopped:
             return  # entry unloaded: nothing published any more
-        self.async_notify()
+        self.async_set_updated_data(self.data)
         if self._publisher is not None:
             self._publisher()
 
@@ -957,12 +957,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     @callback
     def _async_on_clock(self, _now: Any) -> None:
-        """Due time of the clock: poll, unless the previous poll still runs."""
+        """Due time of the clock: poll (skipped by async_poll if one still runs)."""
         if _now is not None:  # a due time of the clock (not the start)
             self._next_poll_at = time.time() + self.scan_interval
-        if self._poll_lock.locked():
-            _LOGGER.debug("%s: previous poll still running, due time skipped", self.name)
-            return
         self._async_spawn(self._async_poll_and_publish(scheduled=True), "poll")
 
     def _async_spawn(self, coro: Any, what: str) -> asyncio.Task | None:
@@ -1003,31 +1000,38 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 raise  # the caller itself was cancelled
 
     async def _async_poll_and_publish(self, *, scheduled: bool = False, wait: bool = False) -> None:
-        """Poll, then publish: this battery's entities, then the system."""
+        """Poll, then publish: this battery's entities, then the system.
+
+        The only "poll then publish" path (clock, sync, update_entity).
+        Published when the battery took its turn, even with the breaker
+        open (nothing read, freshness evaluated again); not when the poll
+        did not run (another one running, entry unloaded).
+        """
         try:
-            await self.async_poll(scheduled=scheduled, wait=wait)
+            ran = await self.async_poll(scheduled=scheduled, wait=wait)
         except Exception as err:  # noqa: BLE001  first poll without answer
             _LOGGER.warning("%s: poll failed: %s", self.name, err)
-        # Also when skipped (breaker): freshness is evaluated again.
-        self._publish()
+            ran = True
+        if ran is not None:
+            self._publish()
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Refresh of this coordinator (update_entity): poll, then the system.
+        """Refresh of this coordinator (update_entity): poll, then publish.
 
-        Same path as the clock (async_poll); the system recomputes its
-        aggregates from the new values. Listeners of this battery are
-        notified by DataUpdateCoordinator with the returned data.
+        DataUpdateCoordinator notifies nothing more (always_update False and
+        the same cache object): a refresh skipped because a poll is running
+        publishes nothing.
         """
-        if await self.async_poll() and self._publisher is not None:
-            self._publisher()
+        await self._async_poll_and_publish()
         return self.data
 
-    async def async_poll(self, *, scheduled: bool = False, wait: bool = False) -> bool:
+    async def async_poll(self, *, scheduled: bool = False, wait: bool = False) -> bool | None:
         """Poll this battery once: the only way its data is read.
 
-        Skipped (False) while the circuit breaker is open (it lets one probe
-        through every probe interval). Two polls never overlap: one asked
-        while another runs is skipped, or with ``wait`` runs after it.
+        True: polled. False: circuit breaker open, nothing read (it lets one
+        probe through every probe interval). None: not run, because another
+        poll of this battery is running (two polls never overlap; with
+        ``wait`` this one runs after it) or the entry is unloaded.
         ``scheduled``: due time of the clock (measured cadence). Publishes
         nothing.
         """
@@ -1038,11 +1042,13 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             )
             return False
         if self._poll_lock.locked() and not wait:
-            _LOGGER.debug("%s: poll already running, not started again", self.name)
-            return False
+            _LOGGER.debug(
+                "%s: poll already running, due time or refresh skipped", self.name,
+            )
+            return None
         async with self._poll_lock:
             if self._stopped:  # waited for the lock while the entry unloaded
-                return False
+                return None
             # A sync requested during this poll applies to what remains of it
             # (_category_due) and to the next one (flag left set).
             self._full_poll, self._force_full_poll = self._force_full_poll, False

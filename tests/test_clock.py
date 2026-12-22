@@ -82,7 +82,7 @@ async def test_due_time_skipped_while_previous_poll_runs(full_hass, clock, caplo
     with caplog.at_level(logging.DEBUG):
         await clock.advance(120)  # previous poll still waiting: skipped
     assert api.calls == ["es"]
-    assert "due time skipped" in caplog.text
+    assert "due time or refresh skipped" in caplog.text
     gate.set()
     await hass.async_block_till_done(wait_background_tasks=True)
     api.calls.clear()

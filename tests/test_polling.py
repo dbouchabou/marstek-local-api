@@ -169,18 +169,23 @@ async def test_sync_during_a_poll_completes_that_poll(hass):
 
 
 async def test_refresh_skipped_during_a_poll_publishes_nothing(hass):
+    """update_entity goes through async_refresh: nothing notified when skipped,
+    one notification of the battery and of the system when it polls."""
     api = FakeApi()
     c = make(hass, api)
     await run(c)
     published = []
-    c.set_publisher(lambda: published.append(1))
+    c.set_publisher(lambda: published.append("system"))
+    c.async_add_listener(lambda: published.append("battery"))
     gate = api.gates["es"] = asyncio.Event()
     poll = asyncio.create_task(c.async_poll())
     await asyncio.sleep(0)
-    await c._async_update_data()  # update_entity during the poll: skipped
+    await c.async_refresh()  # update_entity during the poll: skipped
     assert published == []
     gate.set()
     await poll
+    await c.async_refresh()
+    assert published == ["battery", "system"]
 
 
 async def test_async_sync_during_a_poll(hass):
