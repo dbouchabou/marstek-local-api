@@ -139,7 +139,9 @@ class FakeApi:
         if isinstance(self.set_result, Exception):
             raise self.set_result
         if self.set_result is None:
-            raise MarstekAPIError("No answer to ES.SetMode after 3 attempts")
+            raise MarstekAPIError("No answer to ES.SetMode after 2 windows")
+        if self.set_result:  # the battery applies the accepted mode
+            self.values["mode"] = co.mode_state_from_config(config)
         return bool(self.set_result)
 
 

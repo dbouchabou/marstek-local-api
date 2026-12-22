@@ -17,9 +17,10 @@ def _multi(hass, api, mac="aa"):
     return make_system(hass, device), device
 
 
-async def test_mode_command_during_poll_is_not_overwritten(hass):
-    api = FakeApi()
-    c = make(hass, api)
+@pytest.mark.parametrize("firmware", [148, 151])  # 151: the poll reads the mode too
+async def test_mode_command_during_poll_is_not_overwritten(hass, firmware):
+    api = FakeApi(device={"device": "VenusE 3.0", "ver": firmware, "ble_mac": "aa"})
+    c = make(hass, api, firmware=firmware)
     await run(c)
     gate = api.gates["bat"] = asyncio.Event()
     poll = asyncio.create_task(run(c))
@@ -154,7 +155,7 @@ async def test_multi_slot_services_read_back_once(hass, services):
     api.calls.clear()
     await _call(hass, "clear_manual_schedules", {})
     assert [c["manual_cfg"]["enable"] for c in api.set_calls] == [0] * 10
-    assert api.calls == ["mode"]
+    assert api.calls == []  # Manual already read back: nothing to confirm (lot 1)
     api.set_result = False
     with pytest.raises(HomeAssistantError, match=r"slots: \[0, 1"):
         await _call(hass, "clear_manual_schedules", {})

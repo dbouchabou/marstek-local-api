@@ -59,7 +59,7 @@ async def test_one_battery_entry_is_a_list_of_one(full_hass):
     )
     await hass.async_block_till_done()
     assert [c["mode"] for c in api.set_calls] == ["Manual", "Passive"]
-    assert hass.states.get(_entity_id(hass, "sensor", "bc2a33000010_operating_mode")).state == "Auto"
+    assert hass.states.get(_entity_id(hass, "sensor", "bc2a33000010_operating_mode")).state == "Passive"
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert api.disconnected
