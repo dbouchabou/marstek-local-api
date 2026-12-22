@@ -231,6 +231,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             hass, STORAGE_VERSION, f"{DOMAIN}.{config_entry.entry_id}"
         )
         self._save_pending = False
+        self._closed = False  # set by async_close: nothing published or saved after
         self._scan_interval = scan_interval
 
         super().__init__(hass, _LOGGER, config_entry=config_entry, name="Marstek System")
@@ -289,9 +290,11 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         )
 
     async def async_close(self) -> None:
-        """Stop every coordinator and close every socket (entry unload).
+        """Stop every coordinator, save the counters, close every socket.
 
-        Order matters: stop polling (clock and running polls) first, then close.
+        Order matters: stop polling (clock and running polls) first, then
+        write the counters now (a delayed write may be up to a minute late:
+        the totals shown after a reload would go back), then close.
         """
         for coordinator in self.device_coordinators.values():
             try:
@@ -303,6 +306,11 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 await coordinator.api.disconnect()
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Error disconnecting device API: %s", err)
+        self._closed = True
+        try:
+            await self._store.async_save(self._data_to_save())
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Error saving energy counters: %s", err)
         try:
             await self.async_shutdown()
         except Exception as err:  # noqa: BLE001

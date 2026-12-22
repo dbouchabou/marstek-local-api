@@ -107,6 +107,10 @@ def test_system_counters_persistence_and_grace():
     d = s.SystemCounters(["a", "b"])
     d.load_state(c.export_state())
     d.update("x", "a", 120)
+    # The saved total may lag behind (abrupt stop): unknown until "b" adds
+    # its growth since the save, so it never goes back.
+    assert d.total("x") is None
+    d.update("x", "b", 50)
     assert d.total("x") == 170
     e = s.SystemCounters(["a", "b"], grace=0)
     e._started = time.time() - 10
