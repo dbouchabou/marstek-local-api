@@ -44,17 +44,19 @@ async def test_tiers_are_time_based_and_out_of_cycle_refresh_does_not_shift(hass
     assert api.calls == ["es", "bat", "em", "mode"]
 
 
-async def test_staleness_uses_measured_cycle(hass):
+async def test_staleness_uses_scan_interval_not_the_measured_cycle(hass):
+    """Fixed-rate clock: freshness follows scan_interval; the measured cadence
+    (diagnostics) may be inflated after an outage and must not delay it."""
     api = FakeApi(ES, BAT)
     c = make(hass, api)
     await run(c)
-    c._actual_interval = 148
+    c._actual_interval = 480  # e.g. after an outage
     now = time.time()
-    c.category_last_updated["es"] = now - 360   # old rule (3x120) would say stale
+    c.category_last_updated["es"] = now - 290  # 2.5 x 120 s = 300 s
     assert c.is_category_fresh("es")
-    c.category_last_updated["es"] = now - 371
+    c.category_last_updated["es"] = now - 301
     assert not c.is_category_fresh("es")
-    c.category_last_updated["em"] = now - 700   # medium: 2.5 x 740 = 1850 s
+    c.category_last_updated["em"] = now - 1490  # medium: 2.5 x 600 s = 1500 s
     assert c.is_category_fresh("em")
 
 

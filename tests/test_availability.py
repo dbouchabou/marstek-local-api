@@ -242,3 +242,25 @@ async def test_reachable_writes_no_state_while_reachable(full_hass, clock):
         await clock.advance(23)
     await hass.async_block_till_done()
     assert changes == []
+
+
+async def test_second_outage_detected_as_fast_as_the_first(full_hass, clock):
+    """After a long outage (polls skipped, breaker open) the measured cadence
+    is inflated: reachability and freshness must still use scan_interval."""
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    api = FakeClient.instances[0]
+    api.failures_before_unavailable = 1
+    api.probe_interval = 1000
+    reachable = ("binary_sensor", "bc2a33000001_reachable")
+    soc = ("sensor", "bc2a33000001_battery_soc")
+    for _outage in range(2):
+        _silent(api)
+        await clock.advance(240)
+        assert _state(hass, *reachable).state == "on"
+        await clock.advance(120)  # 360 s after the last answer
+        assert _state(hass, *reachable).state == "off"
+        assert _state(hass, *soc).state == "unavailable"
+        _silent(api, False)
+        await clock.advance(1200)  # the probe gets an answer: back
+        assert _state(hass, *reachable).state == "on"

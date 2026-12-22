@@ -573,8 +573,14 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     @property
     def poll_period(self) -> float:
-        """Real period of this battery's polls: measured, at least scan_interval."""
-        return max(self.scan_interval, self._actual_interval or 0.0)
+        """Period of this battery's polls, for freshness and reachability.
+
+        The clock runs at a fixed rate, so it is scan_interval. The measured
+        cadence (actual_interval) is for the diagnostics only: after an
+        outage (polls skipped, breaker open) it is inflated for a long time
+        and would delay the detection of the next outage.
+        """
+        return self.scan_interval
 
     def _tier_period(self, tier: str) -> float:
         """Effective period of a tier, using the measured cycle length."""
