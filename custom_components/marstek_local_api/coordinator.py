@@ -497,6 +497,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self.sanitizer = PayloadSanitizer(f"{name} {battery.key or ''}".strip())
         self._publisher: Callable[[], None] | None = None
         self._last_command: dict[str, Any] | None = None
+        self._mode_unconfirmed = False  # accepted command not yet read back
         self._last_read_mode: str | None = None
         # Last cache write of each category (display freshness), and last
         # successful read from the battery (polling schedule): an accepted
@@ -814,6 +815,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         payload = self._process(category, result)
         if category == "mode":
             self._check_mode_change(payload.get("mode"))
+            self._mode_unconfirmed = False
         self._store_category(category, payload)
         return True
 
@@ -843,7 +845,12 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return
         command = self._last_command
         since = None if command is None else round(time.monotonic() - command["monotonic"], 1)
-        commanded = command is not None and command["mode"] == mode and since < MODE_COMMAND_WINDOW
+        # Commanded: the mode of the last accepted command, seen within the
+        # window, or at the first read since that command (polls abandoned
+        # or a read-back skipped may push that read past the window).
+        commanded = command is not None and command["mode"] == mode and (
+            since < MODE_COMMAND_WINDOW or self._mode_unconfirmed
+        )
         passive_expired = (
             command is not None
             and command["mode"] == MODE_PASSIVE
@@ -945,6 +952,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
         _LOGGER.info("%s: mode change to %s accepted", self.name, mode)
         self._remember_command(config)
+        self._mode_unconfirmed = True  # until the next read of the mode
         current = (self.data or {}).get("mode") or {}
         # Local state, not a read: it does not postpone the periodic ES.GetMode.
         self._store_category(

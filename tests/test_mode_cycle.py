@@ -4,13 +4,14 @@ import logging
 import pytest
 
 from custom_components.marstek_local_api.const import DOMAIN, EVENT_MODE_CHANGED
+import fakes
 from fakes import FakeApi, FakeClient, FakeEntry, age, make, make_system, run, setup_entry
 
 PASSIVE = {"mode": "Passive", "passive_cfg": {"power": -1500, "cd_time": 3600}}
 
 
-def _battery(hass, firmware, options=None):
-    api = FakeApi(device={"device": "VenusE 3.0", "ver": firmware, "ble_mac": "aa"})
+def _battery(hass, firmware, options=None, mode=None):
+    api = FakeApi(device={"device": "VenusE 3.0", "ver": firmware, "ble_mac": "aa"}, mode=mode)
     entry = FakeEntry("e1", {"devices": [{"host": api.host, "ble_mac": "aa",
                                           "device": "VenusE 3.0", "firmware": firmware}]},
                       options)
@@ -163,4 +164,27 @@ async def test_read_back_after_several_due_times(hass, clock, now_argument):
     await c.async_set_mode(PASSIVE)
     await hass.async_block_till_done(wait_background_tasks=True)
     assert "mode" in api.calls  # next poll in 90 s: read back now
+    await c.async_stop()
+
+
+async def test_command_seen_late_after_an_abandoned_poll_is_still_commanded(hass, clock, caplog):
+    """Auto pressed 10 s before a poll (no read-back), that poll abandoned (ES
+    silent), the next one reads Auto 130 s after the command: commanded."""
+    caplog.set_level(logging.INFO)
+    api, c = _battery(hass, 151, mode={"mode": "Passive"})
+    make_system(hass, c)
+    c.async_start()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    events = []
+    hass.bus.async_listen(EVENT_MODE_CHANGED, events.append)
+    await clock.advance(110)
+    await c.async_set_mode({"mode": "Auto", "auto_cfg": {"enable": 1}})  # next poll in 10 s
+    api.values["es"] = None
+    await clock.advance(10)  # poll abandoned: ES.GetStatus silent
+    api.values["es"] = dict(fakes.ES)
+    await clock.advance(120)  # reads Auto, 130 s after the command
+    await hass.async_block_till_done()
+    assert [(e.data["to_mode"], e.data["commanded"]) for e in events] == [("Auto", True)]
+    assert events[0].data["seconds_since_command"] > 120
+    assert "not commanded" not in caplog.text
     await c.async_stop()

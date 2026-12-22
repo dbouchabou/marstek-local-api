@@ -63,8 +63,10 @@ async def test_not_commanded_change_is_logged(hass, setup, caplog):
 async def test_old_command_is_not_commanded(hass, setup):
     api, c, events = setup
     await c.async_set_mode({"mode": "Manual", "manual_cfg": {}}, read_back=False)
+    api.values["mode"] = {"mode": "Auto"}  # the battery did not apply it
+    await _read_mode(hass, c)  # first read since the command: still Auto
     c._last_command["monotonic"] -= 300
-    api.values["mode"] = {"mode": "Manual"}
+    api.values["mode"] = {"mode": "Manual"}  # changed later, elsewhere
     await _read_mode(hass, c)
     assert events[0].data["commanded"] is False
 
