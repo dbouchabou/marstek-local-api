@@ -408,6 +408,8 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     def async_publish(self) -> None:
         """Recompute and publish the system values (a battery published)."""
+        if self._closed:
+            return
         self.update_count += 1
         self.async_set_updated_data(self._build_data())
         self._schedule_save()
@@ -423,7 +425,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         save is pending, publications (three batteries, mode changes) do
         not call Store.async_delay_save again, which would restart its delay.
         """
-        if self._save_pending:
+        if self._save_pending or self._closed:
             return
         self._save_pending = True
         self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
@@ -497,6 +499,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._poll_lock = asyncio.Lock()
         self._last_scheduled_start: float | None = None
         self._unsub_clock: CALLBACK_TYPE | None = None
+        self._stopped = False  # set by async_stop: no poll, task or publication after
         self._next_poll_at: float | None = None  # next due time of the clock
         self._tasks: set[asyncio.Task] = set()
         self._category_users: dict[str, int] = {}
@@ -770,6 +773,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     def _publish(self) -> None:
         """Notify this battery's entities, then the system, without polling."""
+        if self._stopped:
+            return  # entry unloaded: nothing published any more
         self.async_notify()
         if self._publisher is not None:
             self._publisher()
@@ -894,9 +899,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 "%s: no read-back, the poll in %.0f s reads the mode", self.name, next_poll,
             )
             return
-        self.hass.async_create_task(
-            self.async_poll_mode(), f"{self.name} mode read-back"
-        )
+        self._async_spawn(self.async_poll_mode(), "mode read-back")
 
     async def async_set_mode(self, config: dict[str, Any], read_back: bool = True) -> None:
         """Change the operating mode: the single path for buttons and services.
@@ -962,14 +965,23 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return
         self._async_spawn(self._async_poll_and_publish(scheduled=True), "poll")
 
-    def _async_spawn(self, coro: Any, what: str) -> None:
-        """Background task of this battery, cancelled by async_stop."""
+    def _async_spawn(self, coro: Any, what: str) -> asyncio.Task | None:
+        """Background task of this battery (poll, sync, read-back).
+
+        The only way this battery starts work in the background: async_stop
+        cancels every such task, and none starts once stopped.
+        """
+        if self._stopped:
+            coro.close()
+            return None
         task = self.hass.async_create_background_task(coro, f"{self.name} {what}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
     async def async_stop(self) -> None:
         """Stop the clock and cancel running polls (entry unload)."""
+        self._stopped = True
         if self._unsub_clock is not None:
             self._unsub_clock()
             self._unsub_clock = None
@@ -981,7 +993,14 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     async def async_sync(self) -> None:
         """Full poll now (request_data_sync), after a running one; clock unchanged."""
         self.force_full_poll()
-        await self._async_poll_and_publish(wait=True)
+        task = self._async_spawn(self._async_poll_and_publish(wait=True), "sync")
+        if task is None:
+            return
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not self._stopped:
+                raise  # the caller itself was cancelled
 
     async def _async_poll_and_publish(self, *, scheduled: bool = False, wait: bool = False) -> None:
         """Poll, then publish: this battery's entities, then the system."""
@@ -1022,6 +1041,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             _LOGGER.debug("%s: poll already running, not started again", self.name)
             return False
         async with self._poll_lock:
+            if self._stopped:  # waited for the lock while the entry unloaded
+                return False
             # A sync requested during this poll applies to what remains of it
             # (_category_due) and to the next one (flag left set).
             self._full_poll, self._force_full_poll = self._force_full_poll, False

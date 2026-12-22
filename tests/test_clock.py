@@ -158,3 +158,34 @@ async def test_publication_of_a_skipped_poll_keeps_freshness_current(hass, clock
     await clock.advance(120)
     assert api.calls == [] and notified == ["battery", "system"]
     await battery.async_stop()
+
+
+async def test_nothing_runs_after_unload(full_hass, clock):
+    """A sync waiting behind a poll, then an unload: no request, publication or save after."""
+    hass = full_hass
+    entry = await setup_entry(hass, THREE)
+    coordinator = entry.runtime_data.coordinator
+    battery = coordinator.device_coordinators["bc2a33000001"]
+    api = FakeClient.instances[0]
+    gate = api.gates["es"] = asyncio.Event()
+    await clock.advance(120)  # battery 1's poll waits for ES.GetStatus
+    sync = hass.async_create_task(
+        hass.services.async_call(DOMAIN, "request_data_sync", {}, blocking=True)
+    )
+    await clock.advance(0)
+    published = []
+    battery.async_add_listener(lambda: published.append("battery"))
+    coordinator.async_add_listener(lambda: published.append("system"))
+    api.calls.clear()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    gate.set()
+    await sync  # ends without error
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert api.calls == [] and published == []
+    assert not battery._tasks and coordinator._store._delay_handle is None
+    # Nothing can start any more: read-back, publication, save.
+    battery.schedule_mode_read_back("Passive")
+    battery._publish()
+    coordinator._schedule_save()
+    assert not battery._tasks and published == []
+    assert coordinator._store._delay_handle is None
