@@ -1095,7 +1095,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             def kwargs() -> dict[str, Any]:
                 """Short timeout and single attempt until the battery answers once."""
                 if is_first_update and not successes:
-                    return {"timeout": FIRST_POLL_TIMEOUT, "max_attempts": 1}
+                    return {"timeout": FIRST_POLL_TIMEOUT}  # one window (COMMAND_MAX_ATTEMPTS)
                 return {}
 
             if is_first_update:

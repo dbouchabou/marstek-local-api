@@ -219,11 +219,16 @@ class VirtualTime:
     turns (answers are delivered with call_soon), else it lasts its timeout.
     """
 
+    START = 1000.0  # not 0: a time 0 must not look like "never"
+
     def __init__(self) -> None:
-        self.now = 0.0
+        self.now = self.START
 
     def time(self) -> float:
         return self.now
+
+    def elapsed(self) -> float:
+        return self.now - self.START
 
     async def sleep(self, seconds: float) -> None:
         self.now += max(0.0, seconds)

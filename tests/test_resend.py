@@ -34,7 +34,7 @@ class ScriptedTransport:
             )
 
     def times(self, method=None):
-        return [t for t, m in self.sent if method is None or m["method"] == method]
+        return [t - self.vtime.START for t, m in self.sent if method is None or m["method"] == method]
 
     def get_extra_info(self, _name):
         return None
@@ -80,7 +80,7 @@ async def test_frames_resent_every_2s_with_same_id(battery, vtime):
     transport = transports[0]
     assert transport.times() == [0, 2, 4]
     assert len({m["id"] for _t, m in transport.sent}) == 1
-    assert vtime.now == 6  # one window of 6 s
+    assert vtime.elapsed() == 6  # one window of 6 s
     stats = client.get_command_stats("ES.GetStatus")
     assert stats["total_resends"] == 2 and stats["total_timeouts"] == 1
     assert stats["total_attempts"] == 1
@@ -94,7 +94,7 @@ async def test_answer_to_second_frame_accepted_then_no_resend(battery, vtime):
     assert stats["last_latency"] == 2  # measured from the first frame
     assert stats["last_resends"] == 1 and stats["total_success"] == 1
     await asyncio.sleep(0)
-    assert vtime.now == 2
+    assert vtime.elapsed() == 2
 
 
 async def test_duplicate_answer_ignored(battery):
@@ -165,7 +165,7 @@ async def test_mode_change_two_windows_of_12s(battery):
 async def test_first_poll_window_of_5s(battery, vtime):
     client, transports = battery(never)
     assert await client.send_command("ES.GetStatus", timeout=FIRST_POLL_TIMEOUT, max_attempts=1) is None
-    assert transports[0].times() == [0, 2, 4] and vtime.now == 5
+    assert transports[0].times() == [0, 2, 4] and vtime.elapsed() == 5
 
 
 async def test_resend_statistics_in_diagnostics(battery):
@@ -200,3 +200,43 @@ async def test_answer_during_the_pause_between_windows(battery):
     assert transports[0].times() == [0, 2, 4, 6, 8, 10]  # nothing at 13.5 s
     stats = client.get_command_stats("ES.SetMode")
     assert stats["total_success"] == 1 and stats["total_resends"] == 5
+
+
+async def test_unload_during_a_window(battery):
+    """Entry unloaded while a command waits: no more frame, "closed", no breaker failure."""
+    client, transports = battery(never)
+    command = asyncio.create_task(client.send_command("ES.GetStatus"))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert len(transports[0].sent) == 1
+    await client.disconnect()
+    with pytest.raises(MarstekAPIError, match="closed"):
+        await command
+    assert len(transports[0].sent) == 1
+    assert client.consecutive_failures == 0 and not client._command_lock.locked()
+
+
+@pytest.mark.parametrize("datagram", [b"[1, 2]", b'"text"', b'{"id": "7"}', b'{"result": {}}'])
+async def test_datagram_without_message_id_ignored(battery, datagram):
+    client, _transports = battery(never)
+    seen = []
+    client.register_handler(lambda message, addr: seen.append(message))
+    await client._handle_message(datagram, (HOST, 30000))
+    assert seen == []
+
+
+async def test_request_delay_after_a_command_ending_at_time_zero(battery, vtime):
+    vtime.now = 0.0  # loop clock at 0: the end of the command is still a time
+    client, transports = battery(lambda f, m, t: [ok(m)], request_delay=5)
+    await client.send_command("ES.GetStatus")
+    await client.send_command("Bat.GetStatus")
+    assert [t for t, _m in transports[0].sent] == [0, 5]
+
+
+async def test_discovery_uses_the_client_clock(battery, vtime):
+    client, _transports = battery(never)
+    client.host = None
+    client._sender = None
+    await client.connect()
+    assert await client.discover_devices(timeout=4) == []
+    assert vtime.elapsed() == 6  # broadcasts at 0 and 2 s, then 2 s for late answers

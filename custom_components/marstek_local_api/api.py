@@ -193,7 +193,7 @@ class MarstekUDPClient:
 
         # Serialization
         self._command_lock = asyncio.Lock()
-        self._last_command_at: float = 0.0  # end of the last command
+        self._last_command_at: float | None = None  # end of the last command
         self._last_frame_at: float | None = None  # last frame sent
         self.request_delay = max(0.0, request_delay)
 
@@ -392,6 +392,9 @@ class MarstekUDPClient:
                 "Recv from %s:%s (%d bytes): %s",
                 addr[0], addr[1], len(data), message,
             )
+            if not isinstance(message, dict) or type(message.get("id")) is not int:
+                _LOGGER.debug("Ignoring datagram without message id from %s", addr[0])
+                return
             self._track_answer(message)
             # Snapshot to allow safe (un)register during dispatch.
             for handler in list(self._handlers):
@@ -436,7 +439,7 @@ class MarstekUDPClient:
         """
         now = _now()
         wait = 0.0
-        if self.request_delay > 0 and self._last_command_at > 0:
+        if self.request_delay > 0 and self._last_command_at is not None:
             wait = self.request_delay - (now - self._last_command_at)
         if self._last_frame_at is not None:
             wait = max(wait, RESEND_INTERVAL - (now - self._last_frame_at))
@@ -487,7 +490,8 @@ class MarstekUDPClient:
                     self._on_command_failure()
                 return result
             except Exception:
-                self._on_command_failure()
+                if not self._closed:  # unloaded meanwhile: not a battery failure
+                    self._on_command_failure()
                 raise
             finally:
                 self._last_command_at = _now()
@@ -536,6 +540,7 @@ class MarstekUDPClient:
                     while True:
                         if response_event.is_set():
                             break  # answered during the pause between windows
+                        self._raise_if_closed()  # unloaded during the wait
                         _LOGGER.debug(
                             "Send (window %d/%d, frame %d) → %s:%s: %s",
                             attempt, attempt_limit, frames + 1,
@@ -763,8 +768,7 @@ class MarstekUDPClient:
 
         self.register_handler(handler)
         try:
-            loop = asyncio.get_running_loop()
-            end_time = loop.time() + timeout
+            end_time = _now() + timeout
             broadcast_msg = json.dumps({
                 "id": 0,
                 "method": METHOD_GET_DEVICE,
@@ -772,16 +776,16 @@ class MarstekUDPClient:
             })
             broadcast_addrs = self._get_broadcast_addresses()
             _LOGGER.debug("Broadcasting discovery on: %s", broadcast_addrs)
-            while loop.time() < end_time:
+            while _now() < end_time:
                 for addr in broadcast_addrs:
                     if self.transport:
                         try:
                             self.transport.sendto(broadcast_msg.encode(), (addr, self.remote_port))
                         except Exception as err:  # pylint: disable=broad-except
                             _LOGGER.debug("Discovery send to %s failed: %s", addr, err)
-                await asyncio.sleep(DISCOVERY_BROADCAST_INTERVAL)
+                await _sleep(DISCOVERY_BROADCAST_INTERVAL)
             # Tail wait for slow responders
-            await asyncio.sleep(2)
+            await _sleep(2)
         finally:
             self.unregister_handler(handler)
             _LOGGER.info("Discovery complete: %d device(s)", len(devices))
