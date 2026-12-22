@@ -74,6 +74,7 @@ class FakeApi:
 
     # Statistics: the real client's code.
     _record_command_result = MarstekUDPClient._record_command_result
+    _stats = MarstekUDPClient._stats
     get_command_stats = MarstekUDPClient.get_command_stats
     get_all_command_stats = MarstekUDPClient.get_all_command_stats
 
@@ -208,6 +209,32 @@ class FakeClock:
         self.now = target
         for _ in range(20):
             await asyncio.sleep(0)
+
+
+class VirtualTime:
+    """Simulated time for MarstekUDPClient (api._now, _sleep, _wait).
+
+    A wait ends at once when the awaited answer arrives within a few loop
+    turns (answers are delivered with call_soon), else it lasts its timeout.
+    """
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += max(0.0, seconds)
+        await asyncio.sleep(0)
+
+    async def wait(self, event: asyncio.Event, timeout: float) -> bool:
+        for _ in range(10):
+            if event.is_set():
+                return True
+            await asyncio.sleep(0)
+        self.now += max(0.0, timeout)
+        return event.is_set()
 
 
 class FakeEntry:

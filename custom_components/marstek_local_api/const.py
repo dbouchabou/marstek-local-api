@@ -58,14 +58,19 @@ STORAGE_VERSION: Final = 1
 STORAGE_SAVE_DELAY: Final = 60  # seconds
 
 # Communication timeouts. Measured on 19/12/2026 (2 019 answers): 97 % in
-# less than 0.5 s, 3 % between 1 and 4 s, some later. Reads are repeated at
-# the next cycle, so they keep a short wait; a mode change (write) must not
-# be lost, so it gets a long wait and more attempts. A late answer to an
-# earlier attempt is still accepted (same message id for every attempt).
-COMMAND_TIMEOUT: Final = 6  # Timeout for read commands in seconds
-WRITE_COMMAND_TIMEOUT: Final = 12  # Timeout for ES.SetMode in seconds
-WRITE_COMMAND_MAX_ATTEMPTS: Final = 3  # Attempts for ES.SetMode
-COMMAND_MAX_ATTEMPTS: Final = 2  # Attempts per command before giving up
+# less than 0.5 s, 3 % between 1 and 4 s, some later. A command waits in
+# windows ("attempts"); inside a window the same frame (same message id) is
+# sent again every RESEND_INTERVAL seconds until the first answer, so a lost
+# datagram costs 2 s instead of a whole window. A late answer to an earlier
+# frame is accepted (same id), duplicates are ignored. Reads are repeated at
+# the next cycle: one window. A mode change (write) must not be lost: two
+# long windows. The first poll of a battery uses one short window.
+RESEND_INTERVAL: Final = 2  # Seconds between two frames to a battery
+COMMAND_TIMEOUT: Final = 6  # Window of a read (frames at 0, 2, 4 s)
+COMMAND_MAX_ATTEMPTS: Final = 1  # Windows of a read
+FIRST_POLL_TIMEOUT: Final = 5  # Window of a read until the battery answers once
+WRITE_COMMAND_TIMEOUT: Final = 12  # Window of ES.SetMode (frames every 2 s)
+WRITE_COMMAND_MAX_ATTEMPTS: Final = 2  # Windows of ES.SetMode
 COMMAND_BACKOFF_BASE: Final = 1.5  # Base delay for command retry backoff
 COMMAND_BACKOFF_FACTOR: Final = 2.0  # Multiplier for successive backoff delays
 COMMAND_BACKOFF_MAX: Final = 12.0  # Upper bound on backoff delay

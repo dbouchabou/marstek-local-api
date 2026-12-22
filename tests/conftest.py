@@ -23,7 +23,8 @@ from homeassistant.setup import async_setup_component  # noqa: E402
 
 import custom_components.marstek_local_api as integration  # noqa: E402
 from custom_components.marstek_local_api import coordinator as co  # noqa: E402
-from fakes import FakeClient, FakeClock  # noqa: E402
+from custom_components.marstek_local_api import api  # noqa: E402
+from fakes import FakeClient, FakeClock, VirtualTime  # noqa: E402
 
 
 class FakeConfigEntries:
@@ -81,4 +82,14 @@ def clock(monkeypatch):
     fake = FakeClock()
     monkeypatch.setattr(co, "async_track_time_interval", fake.track)
     monkeypatch.setattr(co, "time", fake)
+    return fake
+
+
+@pytest.fixture
+def vtime(monkeypatch):
+    """Simulated time for the UDP clients (windows, resends, pacing)."""
+    fake = VirtualTime()
+    monkeypatch.setattr(api, "_now", fake.time)
+    monkeypatch.setattr(api, "_sleep", fake.sleep)
+    monkeypatch.setattr(api, "_wait", fake.wait)
     return fake

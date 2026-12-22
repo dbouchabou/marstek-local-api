@@ -24,7 +24,6 @@ from .const import (
     BATTERY_STATE_CHARGING,
     BATTERY_STATE_DISCHARGING,
     BATTERY_STATE_IDLE,
-    COMMAND_TIMEOUT,
     CONF_DEVICES,
     CONF_PORT,
     DEFAULT_MAX_FAILURES,
@@ -35,6 +34,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     EVENT_MODE_CHANGED,
+    FIRST_POLL_TIMEOUT,
     METHOD_BATTERY_STATUS,
     METHOD_ES_STATUS,
     MODE_AI,
@@ -1017,7 +1017,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             def kwargs() -> dict[str, Any]:
                 """Short timeout and single attempt until the battery answers once."""
                 if is_first_update and not successes:
-                    return {"timeout": min(5, COMMAND_TIMEOUT), "max_attempts": 1}
+                    return {"timeout": FIRST_POLL_TIMEOUT, "max_attempts": 1}
                 return {}
 
             if is_first_update:
@@ -1105,4 +1105,6 @@ def _command_diagnostics(prefix: str, stats: dict[str, Any] | None) -> dict[str,
         f"{prefix}_request_total": total_attempts,
         f"{prefix}_success_rate": (total_success / total_attempts) * 100 if total_attempts else None,
         f"{prefix}_last_error": stats.get("last_error"),
+        f"{prefix}_resend_total": stats.get("total_resends", 0),
+        f"{prefix}_duplicate_total": stats.get("duplicate_responses", 0),
     }
