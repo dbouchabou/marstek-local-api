@@ -68,9 +68,10 @@ async def test_publication_reaches_battery_and_system(hass):
     api.values["mode"] = {"mode": "Passive"}
     await device.async_set_mode(PASSIVE)
     await hass.async_block_till_done()  # background read-back
-    # Local state published, then the read-back: the battery's entities
-    # first, then the system (aggregates).
-    assert notified == [("battery", "Passive"), ("system", "Passive")] * 2
+    # Local state published, then the read-back: the battery's entities;
+    # the system keeps the new state without writing its unchanged values.
+    assert notified == [("battery", "Passive")] * 2
+    assert multi.data["devices"]["aa"]["mode"]["mode"] == "Passive"
     assert api.calls[-1] == "mode"
 
 

@@ -119,11 +119,11 @@ async def test_publications_never_move_the_clock(hass, clock):
     battery.async_start()
     await hass.async_block_till_done(wait_background_tasks=True)
     notified = []
-    c.async_add_listener(lambda: notified.append(1))
+    battery.async_add_listener(lambda: notified.append(1))
     due = [t["next"] for t in clock.active()]
     for _ in range(10):  # mode changes every few seconds
         battery._publish()
-    assert len(notified) == 10 and c.last_update_success
+    assert len(notified) == 10 and battery.last_update_success and c.data
     assert [t["next"] for t in clock.active()] == due  # next poll not postponed
     await battery.async_stop()
 
@@ -184,3 +184,22 @@ async def test_counter_save_never_postponed_by_publications(hass, monkeypatch):
     assert set(data["devices"]) == {"a", "b", "c"}
     batteries[0]._publish()
     assert len(saves) == 2  # the next minute's save
+
+
+async def test_system_notified_only_when_its_values_change(hass):
+    battery = make(hass, FakeApi(ES, BAT), "a")
+    system = make_system(hass, battery)
+    await run(battery)
+    notified = []
+    system.async_add_listener(lambda: notified.append(1))
+    battery._publish()
+    battery._publish()  # e.g. mode commands: same aggregates
+    assert notified == []
+    battery.api.values["es"]["ongrid_power"] = 100
+    await run(battery)  # polls and publishes
+    assert notified == [1]
+    # A battery going stale changes the aggregates: entities re-evaluated.
+    battery.category_last_updated = {k: v - 3600 for k, v in battery.category_last_updated.items()}
+    battery._publish()
+    assert notified == [1, 1]
+    assert system.data["aggregates"]["total_grid_power"] is None

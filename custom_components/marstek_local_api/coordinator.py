@@ -411,7 +411,14 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if self._closed:
             return
         self.update_count += 1
-        self.async_set_updated_data(self._build_data())
+        data = self._build_data()
+        if self.data is not None and data["aggregates"] == self.data.get("aggregates"):
+            # Same system values (e.g. a mode command): no state written.
+            # Freshness is part of the aggregates, so a stale battery still
+            # changes them at its next clock publication.
+            self.data = data
+        else:
+            self.async_set_updated_data(data)
         self._schedule_save()
 
     async def _async_update_data(self) -> dict[str, Any]:

@@ -144,7 +144,8 @@ async def test_es_failure_abandons_the_poll(hass):
 
 
 async def test_publication_of_a_skipped_poll_keeps_freshness_current(hass, clock):
-    """Breaker open: nothing read, but entities and system are refreshed."""
+    """Breaker open: nothing read, but the battery's entities are refreshed
+    (freshness), and the system once its values change (battery stale)."""
     api = FakeApi()
     battery = make(hass, api)
     system = make_system(hass, battery)
@@ -156,7 +157,10 @@ async def test_publication_of_a_skipped_poll_keeps_freshness_current(hass, clock
     api.is_available = False
     api.calls.clear()
     await clock.advance(120)
-    assert api.calls == [] and notified == ["battery", "system"]
+    assert api.calls == [] and notified == ["battery"]  # system values unchanged
+    battery.category_last_updated = {k: v - 3600 for k, v in battery.category_last_updated.items()}
+    await clock.advance(120)
+    assert notified == ["battery", "battery", "system"]  # stale: aggregates change
     await battery.async_stop()
 
 

@@ -83,7 +83,8 @@ async def test_battery_publication_only_refreshes_its_entities(full_hass):
     after = {i: hass.states.get(soc[i]).last_reported for i in soc}
     assert after[2] > before[2]  # the battery that published
     assert after[1] == before[1] and after[3] == before[3]  # untouched
-    assert hass.states.get(system).last_reported > system_before  # aggregates
+    # Same system values after a mode command: no state written.
+    assert hass.states.get(system).last_reported == system_before
     # Every battery entity listens to its own battery coordinator.
     for battery in entry.runtime_data.coordinator.device_coordinators.values():
         assert battery._listeners
