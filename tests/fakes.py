@@ -4,8 +4,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from homeassistant import config_entries
+
 from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api.api import MarstekAPIError
+from custom_components.marstek_local_api.const import DOMAIN
 
 ES = {"bat_soc": 26, "bat_cap": 5120, "pv_power": 0, "ongrid_power": 312, "offgrid_power": 0,
       "total_pv_energy": 0, "total_grid_output_energy": 1000, "total_grid_input_energy": 2000,
@@ -111,6 +114,27 @@ class FakeApi:
         return None
 
 
+class FakeClient(FakeApi):
+    """MarstekUDPClient signature, fake behaviour (end-to-end tests).
+
+    ``answers[host]``: Marstek.GetDevice answer of the battery at that host.
+    """
+
+    instances: list["FakeClient"] = []
+    answers: dict[str, dict] = {}
+
+    def __init__(self, hass, host=None, remote_port=30000, **_kwargs):
+        super().__init__(device=dict(FakeClient.answers[host]))
+        self.host = host
+        FakeClient.instances.append(self)
+
+    async def connect(self):
+        return None
+
+    async def disconnect(self):
+        return None
+
+
 def make(hass, api, mac="aa", model="VenusE 3.0", entry=None):
     """Battery coordinator on a fake API (120 s cycle like in production)."""
     return co.MarstekDataUpdateCoordinator(hass, api, model, 151, model, 120, entry, mac)
@@ -120,3 +144,23 @@ async def run(c):
     """One polling cycle, as the multi-device coordinator does it."""
     c.data = await c._async_update_data()
     return c.data
+
+
+async def setup_entry(hass, data, options=None, unique_id="marstek-test"):
+    """Add and set up a Marstek config entry; batteries answer as configured."""
+    for device in data.get("devices", [data]):
+        FakeClient.answers[device["host"]] = {
+            "device": device["device"],
+            "ver": device["firmware"],
+            "ble_mac": device.get("ble_mac"),
+            "wifi_mac": device.get("wifi_mac"),
+        }
+    entry = config_entries.ConfigEntry(
+        version=1, minor_version=1, domain=DOMAIN, title="Marstek",
+        data=data, options=options or {"scan_interval": 120}, source="user",
+        unique_id=unique_id, discovery_keys={}, subentries_data=None,
+    )
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    assert entry.state is config_entries.ConfigEntryState.LOADED
+    return entry

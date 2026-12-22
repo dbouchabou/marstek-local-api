@@ -11,12 +11,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from homeassistant import config_entries, loader  # noqa: E402
 from homeassistant.core import HomeAssistant  # noqa: E402
 from homeassistant.helpers import (  # noqa: E402
     device_registry as dr,
+    entity_registry as er,
     frame,
     issue_registry as ir,
 )
+from homeassistant.setup import async_setup_component  # noqa: E402
+
+import custom_components.marstek_local_api as integration  # noqa: E402
+from custom_components.marstek_local_api import coordinator as co  # noqa: E402
+from custom_components.marstek_local_api.const import DOMAIN  # noqa: E402
+from fakes import FakeClient  # noqa: E402
 
 
 class FakeConfigEntries:
@@ -44,3 +52,26 @@ async def hass(tmp_path):
     yield instance
     await instance.async_block_till_done()
     await instance.async_stop(force=True)
+
+
+@pytest.fixture
+async def full_hass(tmp_path, monkeypatch):
+    """A running Home Assistant core whose Marstek UDP clients are fakes."""
+    instance = HomeAssistant(str(tmp_path))
+    frame.async_setup(instance)
+    loader.async_setup(instance)
+    await er.async_load(instance)
+    await dr.async_load(instance)
+    await ir.async_load(instance)
+    instance.config_entries = config_entries.ConfigEntries(instance, {})
+    await instance.config_entries.async_initialize()
+    assert await async_setup_component(instance, "homeassistant", {})
+    FakeClient.instances = []
+    FakeClient.answers = {}
+    for module in (co, integration):
+        monkeypatch.setattr(module, "MarstekUDPClient", FakeClient, raising=False)
+    monkeypatch.setattr(co, "STAGGER_MIN_STEP", 0, raising=False)
+    monkeypatch.setattr(co, "STAGGER_MAX_STEP", 0, raising=False)
+    yield instance
+    await instance.async_stop(force=True)
+
