@@ -110,15 +110,13 @@ def _device_entries(
     return device_entry, loaded
 
 
-def _resolve_device_coordinator(
-    hass: HomeAssistant,
-    device_id: str,
-) -> MarstekDataUpdateCoordinator:
-    """Resolve the battery coordinator of a Home Assistant device.
+def _device_target(
+    hass: HomeAssistant, device_id: str
+) -> tuple[list[MarstekConfigEntry], MarstekDataUpdateCoordinator | None]:
+    """Entries of a device and its battery coordinator (None: the system device).
 
     The only resolver: one battery or several, an entry is a list of
-    batteries keyed by MAC, the device identifier. The system device is
-    refused.
+    batteries keyed by MAC, the device identifier.
     """
     device_entry, entries = _device_entries(hass, device_id)
     identifier = next(
@@ -128,14 +126,25 @@ def _resolve_device_coordinator(
     if not identifier:
         raise HomeAssistantError(f"Device {device_id} lacks Marstek identifiers")
     if identifier.startswith("system_"):
-        raise HomeAssistantError(
-            f"Device {device_id} targets the aggregate system; please choose a specific battery device"
-        )
+        return entries, None
     for entry in entries:
         for key, coordinator in entry.runtime_data.coordinator.device_coordinators.items():
             if key is not None and key.lower() == identifier.lower():
-                return coordinator
+                return entries, coordinator
     raise HomeAssistantError(f"Could not find device coordinator for device {device_id}")
+
+
+def _resolve_device_coordinator(
+    hass: HomeAssistant,
+    device_id: str,
+) -> MarstekDataUpdateCoordinator:
+    """Battery coordinator of a Home Assistant device; the system device is refused."""
+    coordinator = _device_target(hass, device_id)[1]
+    if coordinator is None:
+        raise HomeAssistantError(
+            f"Device {device_id} targets the aggregate system; please choose a specific battery device"
+        )
+    return coordinator
 
 
 def _manual_config(
@@ -229,7 +238,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             return
 
         if device_id:
-            targets = _device_entries(hass, device_id)[1]
+            targets, battery = _device_target(hass, device_id)
+            if battery is not None:  # one battery: only that one is polled
+                await battery.async_sync()
+                return
         elif entry_id:
             if entry_id not in entries:
                 _LOGGER.warning(

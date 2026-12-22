@@ -193,3 +193,24 @@ async def test_nothing_runs_after_unload(full_hass, clock):
     coordinator._schedule_save()
     assert not battery._tasks and published == []
     assert coordinator._store._delay_handle is None
+
+
+async def test_request_sync_of_one_battery_polls_only_that_one(full_hass, clock):
+    from homeassistant.helpers import device_registry as dr
+
+    hass = full_hass
+    await setup_entry(hass, THREE)
+    for api in FakeClient.instances:
+        api.calls.clear()
+    registry = dr.async_get(hass)
+    battery_2 = registry.async_get_device(identifiers={(DOMAIN, "bc2a33000002")}).id
+    await hass.services.async_call(
+        DOMAIN, "request_data_sync", {"device_id": battery_2}, blocking=True
+    )
+    assert [bool(api.calls) for api in FakeClient.instances] == [False, True, False]
+    # The system device still means every battery of its entry.
+    system = registry.async_get_device(
+        identifiers={(DOMAIN, "system_bc2a33000001_bc2a33000002_bc2a33000003")}
+    ).id
+    await hass.services.async_call(DOMAIN, "request_data_sync", {"device_id": system}, blocking=True)
+    assert all(api.calls for api in FakeClient.instances)
