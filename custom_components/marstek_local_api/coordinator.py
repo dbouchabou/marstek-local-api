@@ -54,6 +54,7 @@ from .sanitize import (
     ES_COUNTERS,
     PayloadSanitizer,
     SystemCounters,
+    available_capacity_wh,
     battery_state,
     derive_battery_power,
 )
@@ -262,7 +263,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 self.hass,
                 api,
                 battery,
-                scan_interval=self._interval,
+                scan_interval=self.scan_interval,
                 config_entry=self.config_entry,
             )
             coordinator.sanitizer.load_state((stored.get("devices") or {}).get(battery.key))
@@ -296,7 +297,8 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             _LOGGER.warning("Error shutting down system coordinator: %s", err)
 
     @property
-    def _interval(self) -> float:
+    def scan_interval(self) -> float:
+        """Nominal seconds between two poll cycles."""
         return self.update_interval.total_seconds() if self.update_interval else DEFAULT_SCAN_INTERVAL
 
     @property
@@ -314,7 +316,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     def _compute_stagger_step(self) -> float:
         """Spread N devices over roughly scan_interval / 5, within bounds."""
         n = max(1, len(self.device_coordinators))
-        raw = self._interval / (n * 5)
+        raw = self.scan_interval / (n * 5)
         return max(STAGGER_MIN_STEP, min(STAGGER_MAX_STEP, raw))
 
     def _calculate_aggregates(self) -> dict[str, Any]:
@@ -370,7 +372,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if fresh_rated > 0:
             aggregates["average_soc"] = sum(soc * r for soc, r, _ in weighted) / fresh_rated
             aggregates["total_available_capacity"] = sum(
-                (100 - soc) * r / 100 for soc, r, _ in weighted
+                available_capacity_wh(soc, r) for soc, r, _ in weighted
             )
         else:
             aggregates["average_soc"] = None
@@ -528,10 +530,6 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     # ---- timing ------------------------------------------------------------
 
     @property
-    def _interval(self) -> float:
-        return self._scan_interval
-
-    @property
     def scan_interval(self) -> float:
         """Nominal seconds between two polls."""
         return self._scan_interval
@@ -548,7 +546,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     def _tier_period(self, tier: str) -> float:
         """Effective period of a tier, using the measured cycle length."""
-        cycle = max(self._interval, self._actual_interval or 0.0)
+        cycle = max(self.scan_interval, self._actual_interval or 0.0)
         return TIER_MULTIPLIERS[tier] * cycle
 
     def _category_due(self, category: str, now: float) -> bool:
@@ -565,8 +563,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         last = self.category_last_read.get(category)
         if last is None:
             return True
-        nominal = TIER_MULTIPLIERS[CATEGORY_TIERS[category]] * self._interval
-        return now - last >= nominal - self._interval / 2
+        nominal = TIER_MULTIPLIERS[CATEGORY_TIERS[category]] * self.scan_interval
+        return now - last >= nominal - self.scan_interval / 2
 
     def force_full_poll(self) -> None:
         """Make every category due at the next refresh (explicit sync request)."""
@@ -617,7 +615,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """Raise a repair issue if the battery at this IP is another one."""
         if not self.device_id:
             return
-        answered = device_info.get("ble_mac") or device_info.get("wifi_mac")
+        answered = device_key(device_info)
         if not answered:
             return
         issue_id = f"identity_{_clean_mac(self.device_id)}"
@@ -967,7 +965,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             if self._last_update_start is not None:
                 measured = now - self._last_update_start
                 # Ignore out-of-cycle refreshes (buttons, services).
-                if measured >= self._interval * 0.8:
+                if measured >= self.scan_interval * 0.8:
                     self._actual_interval = (
                         measured if self._actual_interval is None
                         else 0.8 * self._actual_interval + 0.2 * measured
@@ -1025,7 +1023,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 )
 
             diagnostic_data = {
-                "target_interval": self._interval,
+                "target_interval": self.scan_interval,
                 "actual_interval": self._actual_interval,
                 "rejected_values": dict(self.sanitizer.rejected),
                 "counter_resets_accepted": dict(self.sanitizer.resets_accepted),

@@ -96,6 +96,7 @@ async def test_aggregates_exclude_stale_and_counters_monotonic(hass):
     assert agg["total_battery_power"] == -312 + 2489
     assert agg["combined_state"] == "conflicting"
     assert agg["total_rated_capacity"] == 10240
+    assert agg["total_available_capacity"] == 2 * 3788.8  # (100 - 26) % of 5120 Wh each
     # b goes silent: its power is no longer counted, counters keep their total
     b.category_last_updated = {k: v - 3600 for k, v in b.category_last_updated.items()}
     b.data["es"] = {**b.data["es"], "total_grid_input_energy": 0}
@@ -130,7 +131,7 @@ async def test_battery_coordinator_has_no_timer_of_its_own(hass):
     battery = make(hass, FakeApi(ES, BAT))
     battery.async_add_listener(lambda: None)
     assert battery.update_interval is None and battery._unsub_refresh is None
-    assert battery._interval == 120  # tiers still follow the scan interval
+    assert battery.scan_interval == 120  # tiers still follow the scan interval
 
 
 async def test_identity_warned_once(hass, caplog):

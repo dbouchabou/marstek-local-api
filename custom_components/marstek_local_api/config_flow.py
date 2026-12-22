@@ -16,7 +16,9 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
 from .api import MarstekAPIError, MarstekUDPClient
+from .coordinator import device_key
 from .const import (
+    CONF_DEVICES,
     CONF_PORT,
     DEFAULT_MAX_FAILURES,
     DEFAULT_POLL_EM,
@@ -37,6 +39,21 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 )
 
 
+def _entry_device(host: str, port: int, source: dict[str, Any], model: str | None) -> dict[str, Any]:
+    """Configuration of one battery: one-battery entry data, or an item of a list.
+
+    ``source``: a validate_input result or a discovered device (MACs, firmware).
+    """
+    return {
+        CONF_HOST: host,
+        CONF_PORT: port,
+        "wifi_mac": source.get("wifi_mac"),
+        "ble_mac": source.get("ble_mac"),
+        "device": model,
+        "firmware": source.get("firmware"),
+    }
+
+
 async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemeral_port: bool = False) -> dict[str, Any]:
     """Validate the user input allows us to connect."""
     target_port = data.get(CONF_PORT, DEFAULT_PORT)
@@ -54,7 +71,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemera
             raise CannotConnect("Failed to get device information")
 
         return {
-            "title": f"{device_info.get('device', 'Marstek Device')} ({device_info.get('ble_mac', device_info.get('wifi_mac', 'Unknown'))})",
+            "title": f"{device_info.get('device', 'Marstek Device')} ({device_key(device_info) or 'Unknown'})",
             "device": device_info.get("device"),
             "firmware": device_info.get("ver"),
             "wifi_mac": device_info.get("wifi_mac"),
@@ -163,15 +180,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(
                 title=f"Marstek System ({len(self._discovered_devices)} batteries)",
                 data={
-                    "devices": [
-                        {
-                            CONF_HOST: d["ip"],
-                            CONF_PORT: DEFAULT_PORT,
-                            "wifi_mac": d.get("wifi_mac"),
-                            "ble_mac": d.get("ble_mac"),
-                            "device": d["name"],
-                            "firmware": d["firmware"],
-                        }
+                    CONF_DEVICES: [
+                        _entry_device(d["ip"], DEFAULT_PORT, d, d["name"])
                         for d in self._discovered_devices
                     ],
                 },
@@ -192,14 +202,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_create_entry(
             title=f"{device['name']} ({device['ip']})",
-            data={
-                CONF_HOST: device["ip"],
-                CONF_PORT: DEFAULT_PORT,
-                "wifi_mac": device.get("wifi_mac"),
-                "ble_mac": device.get("ble_mac"),
-                "device": device["name"],
-                "firmware": device["firmware"],
-            },
+            data=_entry_device(device["ip"], DEFAULT_PORT, device, device["name"]),
         )
 
     async def async_step_manual(
@@ -221,14 +224,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
                 return self.async_create_entry(
                     title=info["title"],
-                    data={
-                        CONF_HOST: user_input[CONF_HOST],
-                        CONF_PORT: user_input[CONF_PORT],
-                        "wifi_mac": info["wifi_mac"],
-                        "ble_mac": info["ble_mac"],
-                        "device": info["device"],
-                        "firmware": info["firmware"],
-                    },
+                    data=_entry_device(
+                        user_input[CONF_HOST], user_input[CONF_PORT], info, info["device"]
+                    ),
                 )
 
             except CannotConnect:
@@ -264,14 +262,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._abort_if_unique_id_configured(updates={CONF_HOST: host})
 
             self.context["title_placeholders"] = {"name": info["title"]}
-            self.context["device_info"] = {
-                CONF_HOST: host,
-                CONF_PORT: DEFAULT_PORT,
-                "wifi_mac": info["wifi_mac"],
-                "ble_mac": info["ble_mac"],
-                "device": info["device"],
-                "firmware": info["firmware"],
-            }
+            self.context["device_info"] = _entry_device(host, DEFAULT_PORT, info, info["device"])
 
             return await self.async_step_discovery_confirm()
 
@@ -313,13 +304,20 @@ class OptionsFlow(config_entries.OptionsFlow):
         class exposes it as a read-only property; assigning raises AttributeError
         and breaks the Configure button (500 Internal Server Error).
         """
-        self._devices: list[dict[str, Any]] = list(config_entry.data.get("devices", []))
+        self._devices: list[dict[str, Any]] = list(config_entry.data.get(CONF_DEVICES, []))
         self._discovered_devices: list[dict[str, Any]] = []
         # Index of the device being edited in the two-step Edit-IP flow.
         # None means single-device entry (the form edits config_entry.data
         # directly). Set by async_step_edit_device_ip, consumed by
         # async_step_edit_device_ip_form.
         self._edit_device_index: int | None = None
+
+    def _save_devices(self, devices: list[dict[str, Any]]) -> None:
+        """Store the new battery list of a multi-battery entry."""
+        self.hass.config_entries.async_update_entry(
+            self.config_entry, data={**self.config_entry.data, CONF_DEVICES: devices}
+        )
+        self._devices = devices
 
     def _options_preserving(self, **overrides: Any) -> dict[str, Any]:
         """Return a fresh options dict that preserves existing values.
@@ -619,8 +617,8 @@ class OptionsFlow(config_entries.OptionsFlow):
                     _LOGGER.exception("Unexpected error validating new IP")
                     errors["base"] = "unknown"
                 else:
-                    current_mac = target.get("ble_mac") or target.get("wifi_mac")
-                    new_mac = info.get("ble_mac") or info.get("wifi_mac")
+                    current_mac = device_key(target)
+                    new_mac = device_key(info)
                     if current_mac and new_mac and current_mac != new_mac:
                         _LOGGER.warning(
                             "Edit IP refused for %s: responded with MAC %s, "
@@ -634,29 +632,17 @@ class OptionsFlow(config_entries.OptionsFlow):
                         # async_reload — we DO NOT call async_reload ourselves
                         # to avoid a double/triple-reload that previously made
                         # this action take 30-45s.
+                        updated = {**target, CONF_HOST: new_host, CONF_PORT: new_port}
+                        if info.get("firmware"):
+                            updated["firmware"] = info["firmware"]
                         if is_multi:
                             updated_devices = list(self._devices)
-                            updated = dict(updated_devices[target_index])
-                            updated[CONF_HOST] = new_host
-                            updated[CONF_PORT] = new_port
-                            if info.get("firmware"):
-                                updated["firmware"] = info["firmware"]
                             updated_devices[target_index] = updated
-                            new_data = {**self.config_entry.data, "devices": updated_devices}
+                            self._save_devices(updated_devices)
                         else:
-                            new_data = {
-                                **self.config_entry.data,
-                                CONF_HOST: new_host,
-                                CONF_PORT: new_port,
-                            }
-                            if info.get("firmware"):
-                                new_data["firmware"] = info["firmware"]
-
-                        self.hass.config_entries.async_update_entry(
-                            self.config_entry, data=new_data
-                        )
-                        if is_multi:
-                            self._devices = new_data["devices"]
+                            self.hass.config_entries.async_update_entry(
+                                self.config_entry, data=updated
+                            )
 
                         return self.async_create_entry(
                             title="", data=self._options_preserving()
@@ -712,12 +698,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                 updated_device["device"] = new_name
                 updated_devices[device_index] = updated_device
 
-                new_data = {**self.config_entry.data, "devices": updated_devices}
-                self.hass.config_entries.async_update_entry(
-                    self.config_entry,
-                    data=new_data,
-                )
-                self._devices = updated_devices
+                self._save_devices(updated_devices)
                 return self.async_create_entry(title="", data=self._options_preserving())
 
         default_index = 0
@@ -779,12 +760,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                 if not updated_devices:
                     errors["base"] = "cannot_remove_last_device"
                 else:
-                    new_data = {**self.config_entry.data, "devices": updated_devices}
-                    self.hass.config_entries.async_update_entry(
-                        self.config_entry,
-                        data=new_data,
-                    )
-                    self._devices = updated_devices
+                    self._save_devices(updated_devices)
                     return self.async_create_entry(title="", data=self._options_preserving())
 
         return self.async_show_form(
@@ -809,15 +785,11 @@ class OptionsFlow(config_entries.OptionsFlow):
         if user_input is None:
             await self._async_discover_devices()
 
-        existing_macs = {
-            device.get("ble_mac") or device.get("wifi_mac")
-            for device in self._devices
-            if device.get("ble_mac") or device.get("wifi_mac")
-        }
+        existing_macs = {key for key in map(device_key, self._devices) if key}
         discovered_options: dict[str, str] = {}
 
         for device in self._discovered_devices:
-            mac = device.get("ble_mac") or device.get("wifi_mac") or device.get("mac")
+            mac = device_key(device) or device.get("mac")
             if mac and mac in existing_macs:
                 continue
             discovered_options[device["mac"]] = f"{device['name']} ({device['ip']})"
@@ -845,21 +817,9 @@ class OptionsFlow(config_entries.OptionsFlow):
                 else:
                     updated_devices = list(self._devices)
                     updated_devices.append(
-                        {
-                            CONF_HOST: device["ip"],
-                            CONF_PORT: DEFAULT_PORT,
-                            "wifi_mac": device.get("wifi_mac"),
-                            "ble_mac": device.get("ble_mac"),
-                            "device": device["name"],
-                            "firmware": device["firmware"],
-                        }
+                        _entry_device(device["ip"], DEFAULT_PORT, device, device["name"])
                     )
-                    new_data = {**self.config_entry.data, "devices": updated_devices}
-                    self.hass.config_entries.async_update_entry(
-                        self.config_entry,
-                        data=new_data,
-                    )
-                    self._devices = updated_devices
+                    self._save_devices(updated_devices)
                     return self.async_create_entry(title="", data=self._options_preserving())
 
         return self.async_show_form(
@@ -885,30 +845,20 @@ class OptionsFlow(config_entries.OptionsFlow):
             try:
                 info = await validate_input(self.hass, user_input)
 
-                mac = info.get("ble_mac") or info.get("wifi_mac")
-                if any(
-                    mac and mac == (device.get("ble_mac") or device.get("wifi_mac"))
-                    for device in self._devices
-                ):
+                mac = device_key(info)
+                if mac and any(mac == device_key(device) for device in self._devices):
                     errors["base"] = "device_already_configured"
                 else:
                     updated_devices = list(self._devices)
                     updated_devices.append(
-                        {
-                            CONF_HOST: user_input[CONF_HOST],
-                            CONF_PORT: user_input.get(CONF_PORT, DEFAULT_PORT),
-                            "wifi_mac": info.get("wifi_mac"),
-                            "ble_mac": info.get("ble_mac"),
-                            "device": info.get("device"),
-                            "firmware": info.get("firmware"),
-                        }
+                        _entry_device(
+                            user_input[CONF_HOST],
+                            user_input.get(CONF_PORT, DEFAULT_PORT),
+                            info,
+                            info.get("device"),
+                        )
                     )
-                    new_data = {**self.config_entry.data, "devices": updated_devices}
-                    self.hass.config_entries.async_update_entry(
-                        self.config_entry,
-                        data=new_data,
-                    )
-                    self._devices = updated_devices
+                    self._save_devices(updated_devices)
                     return self.async_create_entry(title="", data=self._options_preserving())
 
             except CannotConnect:

@@ -132,6 +132,16 @@ def derive_battery_power(es: dict[str, Any]) -> float | None:
     return -(ongrid + offgrid)
 
 
+def available_capacity_wh(soc: Any, rated_capacity: Any) -> float | None:
+    """Energy a battery can still store (Wh): the empty share of its rated capacity."""
+    if soc is None or rated_capacity is None:
+        return None
+    try:
+        return (100 - float(soc)) * float(rated_capacity) / 100
+    except (TypeError, ValueError):
+        return None
+
+
 def battery_state(power: float | None) -> str | None:
     """Return charging / discharging / idle for a battery power (W)."""
     if power is None:

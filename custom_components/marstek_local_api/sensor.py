@@ -32,7 +32,7 @@ from .entity import (
     battery_entities,
     system_entities,
 )
-from .sanitize import battery_state
+from .sanitize import available_capacity_wh, battery_state
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -57,16 +57,9 @@ def _wh_to_kwh(value: float | int | None) -> float | None:
 
 
 def _available_capacity_kwh(data: dict) -> float | None:
-    """Calculate remaining capacity in kilowatt-hours."""
+    """Energy the battery can still store, in kilowatt-hours."""
     battery = data.get("battery", {})
-    soc = battery.get("soc")
-    rated = battery.get("rated_capacity")
-    if soc is None or rated is None:
-        return None
-    try:
-        return _wh_to_kwh((100 - float(soc)) * float(rated) / 100)
-    except (TypeError, ValueError):
-        return None
+    return _wh_to_kwh(available_capacity_wh(battery.get("soc"), battery.get("rated_capacity")))
 
 
 SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
