@@ -264,3 +264,22 @@ async def test_second_outage_detected_as_fast_as_the_first(full_hass, clock):
         _silent(api, False)
         await clock.advance(1200)  # the probe gets an answer: back
         assert _state(hass, *reachable).state == "on"
+
+
+async def test_answer_to_a_mode_command_makes_the_battery_reachable(full_hass, clock):
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    api = FakeClient.instances[0]
+    reachable = ("binary_sensor", "bc2a33000001_reachable")
+    _silent(api)  # reads unanswered...
+    await clock.advance(360)
+    assert _state(hass, *reachable).state == "off"
+    battery = next(iter(hass.config_entries.async_entries(DOMAIN))).runtime_data \
+        .coordinator.device_coordinators["bc2a33000001"]
+    await battery.async_set_mode({"mode": "Auto", "auto_cfg": {"enable": 1}})  # ...but SetMode is
+    assert _state(hass, *reachable).state == "on"
+    assert _state(hass, "sensor", "bc2a33000001_last_message_received").state == "0"
+    await clock.advance(360)
+    assert _state(hass, *reachable).state == "off"
+    battery._on_late_set_mode({"mode": "Auto"})  # a late answer is an answer too
+    assert _state(hass, *reachable).state == "on"

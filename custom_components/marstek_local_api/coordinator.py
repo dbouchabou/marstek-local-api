@@ -700,6 +700,10 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """The battery answered at least once since the entry was loaded."""
         return self.last_message_timestamp is not None
 
+    def _answered(self) -> None:
+        """The battery answered (a read or a command): it is reachable."""
+        self.last_message_timestamp = time.time()
+
     def seconds_since_last_message(self) -> int | None:
         """Seconds since the last successful answer of this battery."""
         if self.last_message_timestamp is None:
@@ -971,7 +975,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     async def async_poll_mode(self) -> None:
         """Read the operating mode now (after a mode change) and publish it."""
         if await self._fetch("mode", self.api.get_es_mode, {}):
-            self.last_message_timestamp = time.time()
+            self._answered()
             self._publish()
 
     def schedule_mode_read_back(self, commanded_mode: str | None) -> None:
@@ -1019,7 +1023,10 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             raise HomeAssistantError(
                 f"Battery {target} could not be reached for the change to {mode} mode: {err}"
             ) from err
+        # An answer (accepted or refused) shows the battery reachable at once.
+        self._answered()
         if not accepted:
+            self._publish()
             raise HomeAssistantError(
                 f"Battery {target} refused the change to {mode} mode"
             )
@@ -1047,6 +1054,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """
         self._remember_command(config)
         self._mode_unconfirmed = True
+        self._answered()
+        self._publish()
         if not self.poll_mode:
             return
         self._async_spawn(self.async_poll_mode(), "read-back after a late answer")
@@ -1236,7 +1245,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 self._force_since = None
             self.update_count += 1
             if successes:
-                self.last_message_timestamp = time.time()
+                self._answered()
             elif is_first_update:
                 _LOGGER.warning(
                     "First update did not receive any data from device; "
