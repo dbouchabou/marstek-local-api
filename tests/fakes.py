@@ -40,6 +40,7 @@ class FakeApi:
     host = "192.168.1.3"
     is_available = True
     consecutive_failures = 0
+    failures_before_unavailable = 3
 
     def __init__(self, es=None, bat=None, device=None, mode=None, em=None):
         self.values: dict[str, Any] = {
@@ -113,6 +114,9 @@ class FakeApi:
     def get_command_stats(self, _method):
         return None
 
+    def get_all_command_stats(self):
+        return {}
+
 
 class FakeClient(FakeApi):
     """MarstekUDPClient signature, fake behaviour (end-to-end tests).
@@ -126,18 +130,51 @@ class FakeClient(FakeApi):
     def __init__(self, hass, host=None, remote_port=30000, **_kwargs):
         super().__init__(device=dict(FakeClient.answers[host]))
         self.host = host
+        self.disconnected = False
         FakeClient.instances.append(self)
 
     async def connect(self):
         return None
 
     async def disconnect(self):
+        self.disconnected = True
+
+
+class FakeEntry:
+    """Config entry double: what the coordinators read and register."""
+
+    def __init__(self, entry_id="e1", data=None, options=None):
+        self.entry_id = entry_id
+        self.title = "Marstek"
+        self.data = data if data is not None else {}
+        self.options = options or {}
+        self.pref_disable_polling = False
+
+    def async_on_unload(self, _func):
         return None
 
 
-def make(hass, api, mac="aa", model="VenusE 3.0", entry=None):
+def make(hass, api, mac="aa", model="VenusE 3.0", entry=None, firmware=151):
     """Battery coordinator on a fake API (120 s cycle like in production)."""
-    return co.MarstekDataUpdateCoordinator(hass, api, model, 151, model, 120, entry, mac)
+    battery = co.BatteryConfig(
+        key=mac, host=api.host, port=30000, model=model, firmware=firmware,
+        device_name=f"Marstek {model}",
+    )
+    return co.MarstekDataUpdateCoordinator(hass, api, battery, 120, entry)
+
+
+def make_system(hass, *batteries, entry_id="e1"):
+    """System coordinator of a multi-battery entry holding these batteries."""
+    entry = FakeEntry(entry_id, {"devices": [
+        {"host": b.api.host, "port": 30000, "ble_mac": b.device_id,
+         "device": b.device_model, "firmware": b.firmware_version}
+        for b in batteries
+    ]})
+    system = co.MarstekSystemCoordinator(hass, entry, 120)
+    for battery in batteries:
+        battery.set_publisher(system.async_publish)
+        system.device_coordinators[battery.device_id] = battery
+    return system
 
 
 async def run(c):

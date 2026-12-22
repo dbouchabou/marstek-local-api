@@ -8,23 +8,14 @@ from custom_components.marstek_local_api import button as btn
 from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api import services as svc
 from custom_components.marstek_local_api.const import DOMAIN
-from fakes import FakeApi, make, run
+from fakes import FakeApi, make, make_system, run
 
 PASSIVE = {"mode": "Passive", "passive_cfg": {"power": -1500, "cd_time": 600}}
 
 
-class _Entry:
-    entry_id = "e1"
-    options = {}
-    data = {}
-
-
 def _multi(hass, api, mac="aa"):
-    multi = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": mac}], 120, _Entry())
     device = make(hass, api, mac)
-    device.set_publisher(multi.async_publish)
-    multi.device_coordinators = {mac: device}
-    return multi, device
+    return make_system(hass, device), device
 
 
 async def test_mode_command_during_poll_is_not_overwritten(hass):
@@ -66,36 +57,44 @@ async def test_single_device_publication(hass):
     c._unschedule_refresh()
 
 
-async def test_multi_device_publication_goes_through_system(hass):
+async def test_publication_reaches_battery_and_system(hass):
     api = FakeApi()
     multi, device = _multi(hass, api)
     await run(device)
     notified = []
+    device.async_add_listener(lambda: notified.append(("battery", device.data["mode"]["mode"])))
     multi.async_add_listener(
-        lambda: notified.append(multi.data["devices"]["aa"]["mode"]["mode"])
+        lambda: notified.append(("system", multi.data["devices"]["aa"]["mode"]["mode"]))
     )
     api.values["mode"] = {"mode": "Passive"}
     await device.async_set_mode(PASSIVE)
     await hass.async_block_till_done()  # background read-back
-    # Local state published, then the read-back, both through the system.
-    assert notified == ["Passive", "Passive"]
+    # Local state published, then the read-back: the battery's entities
+    # first, then the system (aggregates).
+    assert notified == [("battery", "Passive"), ("system", "Passive")] * 2
     assert api.calls[-1] == "mode"
     multi._unschedule_refresh()
 
 
-@pytest.mark.parametrize("multi_device", [False, True])
-async def test_button_sends_one_command(hass, multi_device):
+async def test_system_cycle_notifies_battery_entities_once_at_the_end(hass, monkeypatch):
+    monkeypatch.setattr(co, "STAGGER_MIN_STEP", 0)
+    monkeypatch.setattr(co, "STAGGER_MAX_STEP", 0)
+    a, b = make(hass, FakeApi(), "a"), make(hass, FakeApi(), "b")
+    multi = make_system(hass, a, b)
+    order = []
+    a.async_add_listener(lambda: order.append(("a", len(b.api.calls))))
+    b.async_add_listener(lambda: order.append(("b", len(a.api.calls))))
+    await multi.async_refresh()
+    # Both batteries polled before any entity is refreshed (same moment as
+    # before the refactor: the end of the system cycle).
+    assert order == [("a", 5), ("b", 5)]
+    multi._unschedule_refresh()
+
+
+async def test_button_sends_one_command(hass):
     api = FakeApi()
-    if multi_device:
-        multi, device = _multi(hass, api)
-        button = btn.MarstekMultiDeviceAutoModeButton(multi, device, "aa", {"device": "VenusE 3.0"})
-    else:
-        device = make(hass, api)
-
-        class Entry:
-            data = {"ble_mac": "aa", "device": "VenusE 3.0"}
-
-        button = btn.MarstekAutoModeButton(device, Entry())
+    multi, device = _multi(hass, api)
+    button = btn.MarstekModeButton(device, btn.BUTTON_TYPES[0])
     await run(device)
     await button.async_press()
     await hass.async_block_till_done()

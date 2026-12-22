@@ -21,6 +21,8 @@ import logging
 import time
 from typing import Any, Iterable
 
+from .const import BATTERY_STATE_CHARGING, BATTERY_STATE_DISCHARGING, BATTERY_STATE_IDLE
+
 _LOGGER = logging.getLogger(__name__)
 
 # Physical bounds (generous: they only have to catch firmware glitches).
@@ -135,10 +137,10 @@ def battery_state(power: float | None) -> str | None:
     if power is None:
         return None
     if power > IDLE_DEADBAND_W:
-        return "charging"
+        return BATTERY_STATE_CHARGING
     if power < -IDLE_DEADBAND_W:
-        return "discharging"
-    return "idle"
+        return BATTERY_STATE_DISCHARGING
+    return BATTERY_STATE_IDLE
 
 
 class PayloadSanitizer:

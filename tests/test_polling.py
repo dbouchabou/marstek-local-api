@@ -1,14 +1,7 @@
 """Polling schedule: failed reads retried, force_full_poll, on-demand categories."""
 from custom_components.marstek_local_api import binary_sensor as bs
-from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api import sensor as se
 from fakes import FakeApi, make, run
-
-
-class _Entry:
-    entry_id = "e1"
-    options = {}
-    data = {}
 
 
 def _age(c, seconds, *categories):
@@ -83,35 +76,16 @@ async def test_wifi_ble_only_read_when_used(hass):
 
 
 async def test_entities_declare_their_category(hass):
-    multi = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": "aa"}], 120, _Entry())
     device = make(hass, FakeApi())
-    multi.device_coordinators = {"aa": device}
     wifi = next(d for d in se.SENSOR_TYPES if d.key == "wifi_rssi")
     ble = next(d for d in bs.BINARY_SENSOR_TYPES if d.key == "bluetooth_connected")
-    entities = [
-        se.MarstekMultiDeviceSensor(multi, device, wifi, "aa", {"device": "VenusE 3.0"}),
-        bs.MarstekMultiDeviceBinarySensor(multi, device, ble, "aa", {"device": "VenusE 3.0"}),
-    ]
+    entities = [se.MarstekSensor(device, wifi), bs.MarstekBinarySensor(device, ble)]
     for entity in entities:
         await entity.async_added_to_hass()
     assert device.is_category_used("wifi") and device.is_category_used("ble")
     for entity in entities:
         await entity.async_will_remove_from_hass()
     assert not device.is_category_used("wifi") and not device.is_category_used("ble")
-
-
-async def test_single_device_entity_declares_category(hass):
-    c = make(hass, FakeApi())
-
-    class Entry:
-        data = {"ble_mac": "aa", "device": "VenusE 3.0"}
-
-    wifi = next(d for d in se.SENSOR_TYPES if d.key == "wifi_rssi")
-    entity = se.MarstekSensor(c, wifi, Entry())
-    await entity.async_added_to_hass()
-    assert c.is_category_used("wifi")
-    await entity.async_will_remove_from_hass()
-    assert not c.is_category_used("wifi")
 
 
 PASSIVE = {"mode": "Passive", "passive_cfg": {"power": -1500, "cd_time": 600}}

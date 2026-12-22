@@ -18,7 +18,7 @@ async def test_multi_device_entry_setup(full_hass):
     hass = full_hass
     entry = await setup_entry(hass, {"devices": DEVICES})
 
-    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    coordinator = entry.runtime_data.coordinator
     device = coordinator.device_coordinators["aa0000000001"]
     # Enabled entities declared their categories; wifi is used by wifi_rssi,
     # ble only by the disabled-by-default bluetooth_connected.

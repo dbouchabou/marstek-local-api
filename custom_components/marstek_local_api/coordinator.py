@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import timedelta
 import logging
 import random
 import time
-from collections.abc import Callable
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -19,10 +21,16 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 from .api import MarstekAPIError, MarstekUDPClient
 from .compatibility import CompatibilityMatrix
 from .const import (
+    BATTERY_STATE_CHARGING,
+    BATTERY_STATE_DISCHARGING,
+    BATTERY_STATE_IDLE,
     COMMAND_TIMEOUT,
+    CONF_DEVICES,
+    CONF_PORT,
     DEFAULT_MAX_FAILURES,
     DEFAULT_POLL_EM,
     DEFAULT_POLL_MODE,
+    DEFAULT_PORT,
     DEFAULT_REQUEST_DELAY,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -81,9 +89,55 @@ CATEGORY_TIERS: dict[str, str] = {
 STATIC_CATEGORIES = frozenset({"device", "wifi", "ble", "_diagnostic", "aggregates"})
 
 
-def device_key(device: dict[str, Any]) -> str | None:
+def device_key(device: Mapping[str, Any]) -> str | None:
     """Return the identifier under which a configured device is stored."""
     return device.get("ble_mac") or device.get("wifi_mac")
+
+
+@dataclass(frozen=True, kw_only=True)
+class BatteryConfig:
+    """One battery of a config entry, as configured (entry data).
+
+    ``key``: Bluetooth MAC, else Wi-Fi MAC: prefix of the entity unique_id
+    and identifier of the Home Assistant device. ``device_name``: name of
+    that device ("Marstek <model>" for a one-battery entry, followed by the
+    last 4 MAC digits in a multi-battery entry).
+    """
+
+    key: str | None
+    host: str
+    port: int
+    model: str | None
+    firmware: int | None
+    device_name: str
+
+    @classmethod
+    def from_entry_device(cls, device: Mapping[str, Any], *, in_list: bool) -> BatteryConfig:
+        """Battery of a multi-battery list (``in_list``) or of a one-battery entry."""
+        key = device_key(device)
+        model = device.get("device")
+        name = f"Marstek {model or 'Device'}"
+        if in_list:
+            name = f"{name} {(key or '').replace(':', '')[-4:]}"
+        return cls(
+            key=key,
+            host=device[CONF_HOST],
+            port=device.get(CONF_PORT, DEFAULT_PORT),
+            model=model,
+            firmware=device.get("firmware"),
+            device_name=name,
+        )
+
+
+def entry_batteries(data: Mapping[str, Any]) -> list[BatteryConfig]:
+    """Batteries of a config entry: its list, or the entry itself as a list of one.
+
+    Nothing is migrated: a one-battery entry keeps its data (``host`` at the
+    top level) and is only seen as a list here, in memory.
+    """
+    if CONF_DEVICES in data:
+        return [BatteryConfig.from_entry_device(d, in_list=True) for d in data[CONF_DEVICES]]
+    return [BatteryConfig.from_entry_device(data, in_list=False)]
 
 
 def _clean_mac(mac: str | None) -> str:
@@ -126,90 +180,132 @@ class _KeepPollSchedule:
         self.async_update_listeners()
 
 
-class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
-    """Class to manage fetching data from multiple Marstek devices."""
+@dataclass(kw_only=True)
+class MarstekRuntimeData:
+    """What a loaded config entry keeps (``entry.runtime_data``).
+
+    ``skip_reload``: the next entry update was made by the integration
+    itself (new firmware version stored), see async_reload_entry.
+    """
+
+    coordinator: MarstekSystemCoordinator
+    skip_reload: bool = False
+
+
+type MarstekConfigEntry = ConfigEntry[MarstekRuntimeData]
+
+
+def loaded_entries(hass: HomeAssistant) -> dict[str, MarstekConfigEntry]:
+    """Config entries whose setup is complete, by entry id (used by services)."""
+    return hass.data.get(DOMAIN, {})
+
+
+class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
+    """Polls the batteries of one config entry and computes the system values.
+
+    One coordinator type whatever the number of batteries: a one-battery
+    entry is a list of one. The "Marstek System" device and its aggregate
+    entities only exist for multi-battery entries (``has_system_device``).
+    """
 
     def __init__(
         self,
         hass: HomeAssistant,
-        devices: list[dict[str, Any]],
+        config_entry: ConfigEntry,
         scan_interval: int = DEFAULT_SCAN_INTERVAL,
-        config_entry: ConfigEntry | None = None,
     ) -> None:
-        """Initialize the multi-device coordinator."""
-        self.devices = devices
-        self.device_coordinators: dict[str, MarstekDataUpdateCoordinator] = {}
+        """Initialize the system coordinator."""
+        self.batteries = entry_batteries(config_entry.data)
+        self.has_system_device = CONF_DEVICES in config_entry.data
+        self.device_coordinators: dict[str | None, MarstekDataUpdateCoordinator] = {}
         self.update_count = 0
-        self._config_entry = config_entry
-        options = config_entry.options if config_entry else {}
+        options = config_entry.options
         self._request_delay = options.get("request_delay", DEFAULT_REQUEST_DELAY)
         self._max_failures = options.get("max_failures", DEFAULT_MAX_FAILURES)
         self.system_counters = SystemCounters(
-            [key for key in (device_key(d) for d in devices) if key]
+            [battery.key for battery in self.batteries if battery.key]
         )
-        self._store: Store | None = (
-            Store(hass, STORAGE_VERSION, f"{DOMAIN}.{config_entry.entry_id}")
-            if config_entry else None
+        self._store: Store = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{config_entry.entry_id}"
         )
 
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name="Marstek System",
             update_interval=timedelta(seconds=scan_interval),
         )
 
     async def async_setup(self) -> None:
-        """Set up individual device coordinators and restore saved counters."""
-        stored = (await self._store.async_load() if self._store else None) or {}
+        """Set up one coordinator per battery and restore saved counters."""
+        stored = (await self._store.async_load()) or {}
         self.system_counters.load_state(stored.get("system"))
 
-        for device_data in self.devices:
-            mac = device_key(device_data)
-
+        for battery in self.batteries:
             # Each battery gets its own ephemeral UDP socket (see api.py).
             api = MarstekUDPClient(
                 self.hass,
-                host=device_data["host"],
-                remote_port=device_data["port"],
+                host=battery.host,
+                remote_port=battery.port,
                 request_delay=self._request_delay,
                 failures_before_unavailable=self._max_failures,
             )
 
             try:
                 await api.connect()
-            except Exception as err:
-                _LOGGER.error("Failed to connect to device %s: %s", mac, err)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error("Failed to connect to device %s: %s", battery.key, err)
                 continue
 
             coordinator = MarstekDataUpdateCoordinator(
                 self.hass,
                 api,
-                device_name=device_data.get("device", "Marstek Device"),
-                firmware_version=device_data.get("firmware", 0),
-                device_model=device_data.get("device", ""),
-                scan_interval=self.update_interval.total_seconds(),
-                config_entry=self._config_entry,
-                device_mac=mac,
+                battery,
+                scan_interval=self._interval,
+                config_entry=self.config_entry,
             )
-            coordinator.sanitizer.load_state((stored.get("devices") or {}).get(mac))
-            # A battery's own publications (mode change, read-back) go
-            # through the system coordinator, which owns the listeners.
+            coordinator.sanitizer.load_state((stored.get("devices") or {}).get(battery.key))
+            # The system recomputes its aggregates on each battery publication.
             coordinator.set_publisher(self.async_publish)
-            self.device_coordinators[mac] = coordinator
+            self.device_coordinators[battery.key] = coordinator
 
-    def get_device_macs(self) -> list[str]:
-        """Get list of device MACs."""
-        return list(self.device_coordinators.keys())
+        if not self.device_coordinators:
+            raise ConfigEntryNotReady(
+                "Failed to connect to Marstek device(s) at "
+                + ", ".join(battery.host for battery in self.batteries)
+            )
 
-    def get_device_data(self, mac: str) -> dict[str, Any]:
-        """Get data for a specific device."""
-        if mac in self.device_coordinators:
-            return self.device_coordinators[mac].data or {}
-        return {}
+    async def async_close(self) -> None:
+        """Stop every coordinator and close every socket (entry unload).
 
-    def any_device_supports(self, capability: str) -> bool:
-        """Return True if at least one configured device has the capability."""
+        Order matters: stop polling first, then close.
+        """
+        for coordinator in self.device_coordinators.values():
+            try:
+                await coordinator.async_shutdown()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Error shutting down device coordinator: %s", err)
+            try:
+                await coordinator.api.disconnect()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Error disconnecting device API: %s", err)
+        try:
+            await self.async_shutdown()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Error shutting down system coordinator: %s", err)
+
+    @property
+    def _interval(self) -> float:
+        return self.update_interval.total_seconds() if self.update_interval else DEFAULT_SCAN_INTERVAL
+
+    @property
+    def system_unique_id(self) -> str:
+        """Prefix of the system entities' unique_id (sorted battery keys)."""
+        return "_".join(sorted(str(key) for key in self.device_coordinators))
+
+    def any_device_supports(self, capability: str | None) -> bool:
+        """Return True if at least one battery has the capability."""
         return any(
             device_supports(coordinator.device_model, capability)
             for coordinator in self.device_coordinators.values()
@@ -218,8 +314,7 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     def _compute_stagger_step(self) -> float:
         """Spread N devices over roughly scan_interval / 5, within bounds."""
         n = max(1, len(self.device_coordinators))
-        scan = self.update_interval.total_seconds() if self.update_interval else DEFAULT_SCAN_INTERVAL
-        raw = scan / (n * 5)
+        raw = self._interval / (n * 5)
         return max(STAGGER_MIN_STEP, min(STAGGER_MAX_STEP, raw))
 
     def _calculate_aggregates(self) -> dict[str, Any]:
@@ -307,8 +402,6 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     def _schedule_save(self) -> None:
         """Persist counters (debounced) so totals survive restarts."""
-        if not self._store:
-            return
         self._store.async_delay_save(
             lambda: {
                 "system": self.system_counters.export_state(),
@@ -321,7 +414,7 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         )
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Update data from all devices with staggered start times."""
+        """Update data from all batteries with staggered start times."""
         coordinators_items = list(self.device_coordinators.items())
         stagger_step = self._compute_stagger_step()
 
@@ -355,6 +448,12 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return_exceptions=True,
         )
 
+        # Each battery's entities, then (by returning) the system's: same
+        # moment as before, at the end of the cycle. A silent battery's
+        # entities are refreshed too, so their freshness is re-evaluated.
+        for coordinator in self.device_coordinators.values():
+            coordinator.async_notify()
+
         self.update_count += 1
         data = self._build_data()
         self._schedule_save()
@@ -366,15 +465,15 @@ def _combined_state(states: list[str | None]) -> str | None:
     states = [s for s in states if s is not None]
     if not states:
         return None
-    charging = states.count("charging")
-    discharging = states.count("discharging")
+    charging = states.count(BATTERY_STATE_CHARGING)
+    discharging = states.count(BATTERY_STATE_DISCHARGING)
     if charging and discharging:
         return "conflicting"
     if charging:
-        return "charging" if charging == len(states) else "partly_charging"
+        return BATTERY_STATE_CHARGING if charging == len(states) else "partly_charging"
     if discharging:
-        return "discharging" if discharging == len(states) else "partly_discharging"
-    return "idle"
+        return BATTERY_STATE_DISCHARGING if discharging == len(states) else "partly_discharging"
+    return BATTERY_STATE_IDLE
 
 
 class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
@@ -384,25 +483,27 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self,
         hass: HomeAssistant,
         api: MarstekUDPClient,
-        device_name: str,
-        firmware_version: int,
-        device_model: str,
-        scan_interval: int = DEFAULT_SCAN_INTERVAL,
+        battery: BatteryConfig,
+        scan_interval: float = DEFAULT_SCAN_INTERVAL,
         config_entry: ConfigEntry | None = None,
-        device_mac: str | None = None,
     ) -> None:
-        """Initialize the coordinator."""
+        """Initialize the coordinator.
+
+        No refresh timer of its own (``update_interval`` None): the system
+        coordinator polls the batteries; ``scan_interval`` sets the tiers.
+        """
         self.api = api
-        self.firmware_version = firmware_version
-        self.device_model = device_model
+        self.battery = battery
+        self.firmware_version = battery.firmware or 0
+        self.device_model = battery.model or ""
+        self._scan_interval = scan_interval
         self.last_message_timestamp: float | None = None
         self.update_count = 0
         self._last_update_start: float | None = None
         self._actual_interval: float | None = None
-        self._config_entry = config_entry
-        self._device_mac = device_mac
         self._identity_reported: str | None = None
-        self.sanitizer = PayloadSanitizer(f"Marstek {device_name} {device_mac or ''}".strip())
+        name = battery.device_name
+        self.sanitizer = PayloadSanitizer(f"{name} {battery.key or ''}".strip())
         self._publisher: Callable[[], None] | None = None
         self._last_command: dict[str, Any] | None = None
         self._last_read_mode: str | None = None
@@ -421,27 +522,37 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         _LOGGER.info(
             "Coordinator init for %s (mac=%s): "
             "poll_mode=%s, poll_em=%s, device_model=%r, firmware=%s",
-            device_name, device_mac or "single-device",
-            self.poll_mode, self.poll_em, device_model, firmware_version,
+            name, battery.key,
+            self.poll_mode, self.poll_em, self.device_model, self.firmware_version,
         )
 
         self.compatibility = CompatibilityMatrix(
-            device_model=device_model,
-            firmware_version=firmware_version,
+            device_model=self.device_model,
+            firmware_version=self.firmware_version,
         )
 
-        super().__init__(
-            hass,
-            _LOGGER,
-            name=f"Marstek {device_name}",
-            update_interval=timedelta(seconds=scan_interval),
-        )
+        super().__init__(hass, _LOGGER, config_entry=config_entry, name=name)
 
     # ---- timing ------------------------------------------------------------
 
     @property
     def _interval(self) -> float:
-        return self.update_interval.total_seconds() if self.update_interval else DEFAULT_SCAN_INTERVAL
+        return self._scan_interval
+
+    @property
+    def scan_interval(self) -> float:
+        """Nominal seconds between two polls."""
+        return self._scan_interval
+
+    @property
+    def actual_interval(self) -> float | None:
+        """Measured seconds between two polls (moving average), None at first."""
+        return self._actual_interval
+
+    @property
+    def last_update_start(self) -> float | None:
+        """Time (epoch) the last poll started."""
+        return self._last_update_start
 
     def _tier_period(self, tier: str) -> float:
         """Effective period of a tier, using the measured cycle length."""
@@ -507,22 +618,18 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     @property
     def device_id(self) -> str | None:
-        """MAC identifying this battery (multi-device key or single entry)."""
-        if self._device_mac:
-            return self._device_mac
-        if self._config_entry:
-            return self._config_entry.data.get("ble_mac") or self._config_entry.data.get("wifi_mac")
-        return None
+        """MAC identifying this battery (entity unique_id prefix, device identifier)."""
+        return self.battery.key
 
     def _check_identity(self, device_info: dict) -> None:
         """Raise a repair issue if the battery at this IP is another one."""
-        if not self._device_mac or not self._config_entry:
+        if not self.device_id:
             return
         answered = device_info.get("ble_mac") or device_info.get("wifi_mac")
         if not answered:
             return
-        issue_id = f"identity_{_clean_mac(self._device_mac)}"
-        if _clean_mac(answered) == _clean_mac(self._device_mac):
+        issue_id = f"identity_{_clean_mac(self.device_id)}"
+        if _clean_mac(answered) == _clean_mac(self.device_id):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
             self._identity_reported = None
             return
@@ -532,7 +639,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         _LOGGER.warning(
             "Battery at %s answers with MAC %s instead of the configured %s "
             "(replaced battery or IP address reassigned)",
-            self.api.host, answered, self._device_mac,
+            self.api.host, answered, self.device_id,
         )
         ir.async_create_issue(
             self.hass,
@@ -543,7 +650,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             translation_key="identity_mismatch",
             translation_placeholders={
                 "host": str(self.api.host),
-                "configured": str(self._device_mac),
+                "configured": str(self.device_id),
                 "answered": str(answered),
             },
         )
@@ -579,29 +686,33 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                     device.id, sw_version=str(self.firmware_version), model=self.device_model,
                 )
 
-        if not self._config_entry:
+        if not self.config_entry:
             return
-        new_data = dict(self._config_entry.data)
-        if "devices" in new_data and self._device_mac:
+        new_data = dict(self.config_entry.data)
+        if CONF_DEVICES in new_data:
             devices = []
-            for device in new_data["devices"]:
-                if device_key(device) == self._device_mac:
+            for device in new_data[CONF_DEVICES]:
+                if device_key(device) == self.device_id:
                     device = {**device, "firmware": self.firmware_version, "device": self.device_model}
                 devices.append(device)
-            new_data["devices"] = devices
+            new_data[CONF_DEVICES] = devices
         else:
             new_data["firmware"] = self.firmware_version
             new_data["device"] = self.device_model
         # Storing the new version must not reload the entry (that made every
         # Marstek entity unavailable); see async_reload_entry in __init__.py.
-        entry_data = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
-        if entry_data is not None:
-            entry_data["skip_reload"] = True
-        updated = self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
-        if not updated and entry_data is not None:
+        # Only a loaded entry has an update listener to consume the flag.
+        loaded = self.config_entry.entry_id in loaded_entries(self.hass)
+        runtime_data: MarstekRuntimeData | None = (
+            self.config_entry.runtime_data if loaded else None
+        )
+        if runtime_data is not None:
+            runtime_data.skip_reload = True
+        updated = self.hass.config_entries.async_update_entry(self.config_entry, data=new_data)
+        if not updated and runtime_data is not None:
             # Nothing changed, so no update listener will consume the flag:
             # left set, it would swallow the next real reload.
-            entry_data.pop("skip_reload", None)
+            runtime_data.skip_reload = False
 
     def _store_device_info(self, device_info: dict) -> None:
         self._store_category("device", device_info)
@@ -648,15 +759,18 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             self.category_last_read[category] = now
 
     def set_publisher(self, publisher: Callable[[], None] | None) -> None:
-        """Publish through another coordinator (multi-device entries)."""
+        """Also notify another coordinator on each publication (the system)."""
         self._publisher = publisher
 
+    def async_notify(self) -> None:
+        """Notify this battery's entities of the current cache."""
+        self.async_set_updated_data(self.data)
+
     def _publish(self) -> None:
-        """Notify listeners of the current cache without polling."""
+        """Notify this battery's entities, then the system, without polling."""
+        self.async_notify()
         if self._publisher is not None:
             self._publisher()
-        else:
-            self.async_set_updated_data(self.data)
 
     async def _fetch(
         self,
@@ -784,7 +898,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         missing answer.
         """
         mode = config.get("mode")
-        target = self._device_mac or self.api.host
+        target = self.device_id or self.api.host
         try:
             accepted = await self.api.set_es_mode(config)
         except MarstekAPIError as err:

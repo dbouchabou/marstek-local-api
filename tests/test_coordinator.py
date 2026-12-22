@@ -6,7 +6,7 @@ from homeassistant.helpers import issue_registry as ir
 from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api.const import DOMAIN
 from custom_components.marstek_local_api.device_capabilities import device_supports
-from fakes import BAT, ES, FakeApi, make, run
+from fakes import BAT, ES, FakeApi, FakeEntry, make, make_system, run
 
 
 def test_capabilities():
@@ -72,17 +72,10 @@ async def test_spike_filtered_in_coordinator(hass):
     assert data["_diagnostic"]["rejected_values"]["battery.bat_temp"] == 1
 
 
-class _Entry:
-    def __init__(self, entry_id, data):
-        self.entry_id = entry_id
-        self.options = {}
-        self.data = data
-
-
 async def test_identity_issue(hass):
     api = FakeApi(ES, BAT, device={"device": "VenusE 3.0", "ver": 148, "ble_mac": "9030d61e4dac"})
-    entry = _Entry("e1", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
-    c = co.MarstekDataUpdateCoordinator(hass, api, "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "bc2a33601e57")
+    entry = FakeEntry("e1", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
+    c = make(hass, api, "bc2a33601e57", entry=entry, firmware=148)
     issues = ir.async_get(hass)
     await run(c)
     assert issues.async_get_issue(DOMAIN, "identity_bc2a33601e57") is not None
@@ -93,10 +86,9 @@ async def test_identity_issue(hass):
 
 
 async def test_aggregates_exclude_stale_and_counters_monotonic(hass):
-    m = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": "a"}, {"ble_mac": "b"}], 120, _Entry("e1", {}))
     a = make(hass, FakeApi(ES, BAT), "a")
     b = make(hass, FakeApi({**ES, "ongrid_power": -2489, "total_grid_input_energy": 5000}, BAT), "b")
-    m.device_coordinators = {"a": a, "b": b}
+    m = make_system(hass, a, b)
     for c in (a, b):
         await run(c)
     agg = m._calculate_aggregates()
@@ -121,7 +113,8 @@ def test_combined_state():
 
 
 async def test_publish_keeps_schedule(hass):
-    c = make(hass, FakeApi(ES, BAT))
+    battery = make(hass, FakeApi(ES, BAT))
+    c = make_system(hass, battery)
     notified = []
     c.async_add_listener(lambda: notified.append(1))
     scheduled = c._unsub_refresh
@@ -132,10 +125,18 @@ async def test_publish_keeps_schedule(hass):
     c._unschedule_refresh()
 
 
+async def test_battery_coordinator_has_no_timer_of_its_own(hass):
+    """Entities listen to their battery; the system still does the polling."""
+    battery = make(hass, FakeApi(ES, BAT))
+    battery.async_add_listener(lambda: None)
+    assert battery.update_interval is None and battery._unsub_refresh is None
+    assert battery._interval == 120  # tiers still follow the scan interval
+
+
 async def test_identity_warned_once(hass, caplog):
     api = FakeApi(ES, BAT, device={"device": "VenusE 3.0", "ver": 148, "ble_mac": "9030d61e4dac"})
-    entry = _Entry("e2", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
-    c = co.MarstekDataUpdateCoordinator(hass, api, "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "bc2a33601e57")
+    entry = FakeEntry("e2", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
+    c = make(hass, api, "bc2a33601e57", entry=entry, firmware=148)
     with caplog.at_level(logging.WARNING):
         for _ in range(3):
             c._check_identity(api.device)
@@ -143,23 +144,30 @@ async def test_identity_warned_once(hass, caplog):
 
 
 async def test_skip_reload_cleared_when_entry_unchanged(hass):
-    entry = _Entry("e3", {"devices": [{"ble_mac": "aa", "device": "VenusE 3.0", "firmware": 151}]})
-    hass.data[DOMAIN] = {"e3": {}}
-    c = co.MarstekDataUpdateCoordinator(hass, FakeApi(), "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "aa")
+    entry = FakeEntry("e3", {"devices": [{"ble_mac": "aa", "device": "VenusE 3.0", "firmware": 151}]})
+    c = make(hass, FakeApi(), "aa", entry=entry, firmware=148)
+    entry.runtime_data = co.MarstekRuntimeData(coordinator=None)
+    hass.data[DOMAIN] = {"e3": entry}
     # Version differs from the coordinator, but the entry already holds it.
     c._update_device_version({"device": "VenusE 3.0", "ver": 151})
     assert hass.config_entries.updates == []
-    assert "skip_reload" not in hass.data[DOMAIN]["e3"]
+    assert entry.runtime_data.skip_reload is False
     # A real change keeps the flag for the update listener.
     c._update_device_version({"device": "VenusE 3.0", "ver": 152})
-    assert hass.config_entries.updates and hass.data[DOMAIN]["e3"]["skip_reload"] is True
+    assert hass.config_entries.updates and entry.runtime_data.skip_reload is True
+
+
+async def test_one_battery_entry_version_stored_at_top_level(hass):
+    entry = FakeEntry("e5", {"host": "192.0.2.1", "ble_mac": "aa", "device": "VenusE 3.0", "firmware": 151})
+    c = make(hass, FakeApi(), "aa", entry=entry)
+    c._update_device_version({"device": "VenusE 3.0", "ver": 152})
+    assert entry.data == {"host": "192.0.2.1", "ble_mac": "aa", "device": "VenusE 3.0", "firmware": 152}
 
 
 async def test_publications_do_not_postpone_counter_save(hass, monkeypatch):
     monkeypatch.setattr(co, "STAGGER_MIN_STEP", 0)
     monkeypatch.setattr(co, "STAGGER_MAX_STEP", 0)
-    m = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": "a"}], 120, _Entry("e4", {}))
-    m.device_coordinators = {"a": make(hass, FakeApi(ES, BAT), "a")}
+    m = make_system(hass, make(hass, FakeApi(ES, BAT), "a"), entry_id="e4")
     saves = []
     monkeypatch.setattr(m._store, "async_delay_save", lambda fn, delay: saves.append(delay))
     m.data = await m._async_update_data()

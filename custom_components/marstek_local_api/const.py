@@ -5,6 +5,7 @@ DOMAIN: Final = "marstek_local_api"
 
 # Configuration keys
 CONF_PORT: Final = "port"
+CONF_DEVICES: Final = "devices"  # list of batteries of a multi-battery entry
 
 # Default values
 DEFAULT_PORT: Final = 30000
@@ -94,25 +95,13 @@ ALL_API_METHODS: Final = [
 ]
 
 # JSON-RPC Error Codes (from API spec)
-ERROR_PARSE_ERROR: Final = -32700
-ERROR_INVALID_REQUEST: Final = -32600
 ERROR_METHOD_NOT_FOUND: Final = -32601
-ERROR_INVALID_PARAMS: Final = -32602
-ERROR_INTERNAL_ERROR: Final = -32603
-
-# Device models
-DEVICE_MODEL_VENUS_A: Final = "VenusA"
-DEVICE_MODEL_VENUS_C: Final = "VenusC"
-DEVICE_MODEL_VENUS_D: Final = "VenusD"
-DEVICE_MODEL_VENUS_E: Final = "VenusE"
 
 # Operating modes
 MODE_AUTO: Final = "Auto"
 MODE_AI: Final = "AI"
 MODE_MANUAL: Final = "Manual"
 MODE_PASSIVE: Final = "Passive"
-
-OPERATING_MODES: Final = [MODE_AUTO, MODE_AI, MODE_MANUAL, MODE_PASSIVE]
 
 # Fired when a mode read differs from the previously read mode.
 EVENT_MODE_CHANGED: Final = f"{DOMAIN}_mode_changed"
@@ -127,18 +116,9 @@ BATTERY_STATE_DISCHARGING: Final = "discharging"
 
 # Bluetooth states
 BLE_STATE_CONNECT: Final = "connect"
-BLE_STATE_DISCONNECT: Final = "disconnect"
 
 # CT states
-CT_STATE_DISCONNECTED: Final = 0
 CT_STATE_CONNECTED: Final = 1
-
-# Data keys
-DATA_COORDINATOR: Final = "coordinator"
-DATA_DEVICE_INFO: Final = "device_info"
-
-# Platforms
-PLATFORMS: Final = ["sensor", "binary_sensor", "button"]
 
 # Services
 SERVICE_REQUEST_SYNC: Final = "request_data_sync"
@@ -157,5 +137,4 @@ WEEKDAY_MAP: Final = {
     "sat": 32,  # 0100000
     "sun": 64,  # 1000000
 }
-WEEKDAYS_ALL: Final = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 MAX_SCHEDULE_SLOTS: Final = 10  # Venus C/E supports slots 0-9

@@ -1,16 +1,26 @@
 """Diagnostics support for Marstek Local API."""
 from __future__ import annotations
 
+import time
 from typing import Any
 
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.redact import async_redact_data
 
-from .const import DATA_COORDINATOR, DOMAIN
-from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
+from .coordinator import MarstekConfigEntry, MarstekDataUpdateCoordinator
 
-TO_REDACT = ["wifi_name", "ssid"]
+# Network identity of the batteries and of the home network.
+TO_REDACT = {
+    "title",
+    "wifi_mac",
+    "ble_mac",
+    "ip",
+    "sta_ip",
+    "sta_gate",
+    "sta_dns",
+    "wifi_name",
+    "ssid",
+}
 
 
 def _command_compatibility_summary(command_stats: dict[str, Any]) -> dict[str, Any]:
@@ -36,93 +46,78 @@ def _command_compatibility_summary(command_stats: dict[str, Any]) -> dict[str, A
     }
 
 
-def _command_stats_snapshot(coordinator: MarstekDataUpdateCoordinator) -> dict[str, Any]:
-    """Get all command statistics for compatibility tracking."""
-    return coordinator.api.get_all_command_stats()
+def _seconds_ago(timestamps: dict[str, float], now: float) -> dict[str, float]:
+    return {category: round(now - stamp, 1) for category, stamp in sorted(timestamps.items())}
 
 
-def _coordinator_snapshot(coordinator: MarstekDataUpdateCoordinator) -> dict[str, Any]:
-    diagnostic_payload = coordinator.data.get("_diagnostic") if coordinator.data else None
-    update_interval = coordinator.update_interval.total_seconds() if coordinator.update_interval else None
+def _battery_snapshot(coordinator: MarstekDataUpdateCoordinator) -> dict[str, Any]:
+    """Diagnostics of one battery (not redacted yet)."""
+    data = coordinator.data or {}
+    device_info = data.get("device", {})
+    command_stats = coordinator.api.get_all_command_stats()
+    api = coordinator.api
+    now = time.time()
 
-    # Get device identification from coordinator data
-    device_info = coordinator.data.get("device", {}) if coordinator.data else {}
-
-    # Get command stats
-    command_stats = _command_stats_snapshot(coordinator)
-    compatibility_summary = _command_compatibility_summary(command_stats)
-
-    snapshot = {
+    return {
         # Device identification
         "device_model": device_info.get("device") or coordinator.device_model,
         "firmware_version": device_info.get("ver") or coordinator.firmware_version,
         "ble_mac": device_info.get("ble_mac"),
         "wifi_mac": device_info.get("wifi_mac"),
         "wifi_name": device_info.get("wifi_name"),
-        "device_ip": device_info.get("ip"),
+        "ip": device_info.get("ip"),
 
         # Coordinator info
         "device_name": coordinator.name,
-        "update_interval": update_interval,
+        "target_interval": coordinator.scan_interval,
+        "measured_interval": coordinator.actual_interval,
         "update_count": coordinator.update_count,
-        "last_update_started": coordinator._last_update_start,  # pylint: disable=protected-access
+        "last_update_started": coordinator.last_update_start,
+        "seconds_since_last_message": coordinator.seconds_since_last_message(),
+        "seconds_since_last_read": _seconds_ago(coordinator.category_last_read, now),
+        "seconds_since_last_update": _seconds_ago(coordinator.category_last_updated, now),
+        "circuit_breaker": {
+            "available": api.is_available,
+            "consecutive_failures": api.consecutive_failures,
+            "failures_before_unavailable": api.failures_before_unavailable,
+        },
 
         # Current sensor data
-        "sensor_data": coordinator.data,
+        "sensor_data": data,
 
         # Diagnostic payload
-        "diagnostic_payload": diagnostic_payload,
+        "diagnostic_payload": data.get("_diagnostic"),
 
         # Command compatibility matrix
         "command_compatibility": command_stats,
-        "compatibility_summary": compatibility_summary,
-    }
-
-    return async_redact_data(snapshot, TO_REDACT)
-
-
-def _multi_diagnostics(coordinator: MarstekMultiDeviceCoordinator) -> dict[str, Any]:
-    devices: dict[str, Any] = {}
-    for mac, device_coordinator in coordinator.device_coordinators.items():
-        devices[mac] = _coordinator_snapshot(device_coordinator)
-
-    aggregates = coordinator.data.get("aggregates") if coordinator.data else None
-
-    return {
-        "requested_interval": coordinator.update_interval.total_seconds() if coordinator.update_interval else None,
-        "diagnostic_payload": coordinator.data.get("_diagnostic") if coordinator.data else None,
-        "devices": devices,
-        "aggregates": aggregates,
+        "compatibility_summary": _command_compatibility_summary(command_stats),
     }
 
 
 async def async_get_config_entry_diagnostics(
-    hass: HomeAssistant, entry: ConfigEntry
+    hass: HomeAssistant, entry: MarstekConfigEntry
 ) -> dict[str, Any]:
-    """Return diagnostics for a config entry."""
-    data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-    if not data:
-        return {"error": "integration_not_initialized"}
-
-    coordinator = data.get(DATA_COORDINATOR)
-
-    if isinstance(coordinator, MarstekMultiDeviceCoordinator):
-        return {
+    """Return diagnostics for a config entry (one battery or several)."""
+    coordinator = entry.runtime_data.coordinator
+    system_data = coordinator.data or {}
+    return async_redact_data(
+        {
             "entry": {
                 "title": entry.title,
                 "device_count": len(coordinator.device_coordinators),
+                "has_system_device": coordinator.has_system_device,
             },
-            "multi": _multi_diagnostics(coordinator),
-        }
-
-    if isinstance(coordinator, MarstekDataUpdateCoordinator):
-        return {
-            "entry": {
-                "title": entry.title,
-                "device": entry.data.get("device"),
-                "ble_mac": entry.data.get("ble_mac"),
+            "system": {
+                "requested_interval": coordinator.update_interval.total_seconds()
+                if coordinator.update_interval else None,
+                "update_count": coordinator.update_count,
+                "aggregates": system_data.get("aggregates"),
             },
-            "device": _coordinator_snapshot(coordinator),
-        }
-
-    return {"error": "unknown_coordinator"}
+            # A list, not a dict keyed by MAC: keys are not redacted.
+            "devices": [
+                _battery_snapshot(device_coordinator)
+                for device_coordinator in coordinator.device_coordinators.values()
+            ],
+        },
+        TO_REDACT,
+    )

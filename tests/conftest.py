@@ -23,7 +23,6 @@ from homeassistant.setup import async_setup_component  # noqa: E402
 
 import custom_components.marstek_local_api as integration  # noqa: E402
 from custom_components.marstek_local_api import coordinator as co  # noqa: E402
-from custom_components.marstek_local_api.const import DOMAIN  # noqa: E402
 from fakes import FakeClient  # noqa: E402
 
 
