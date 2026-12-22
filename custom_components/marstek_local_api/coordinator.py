@@ -322,6 +322,17 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         return self._scan_interval
 
     @property
+    def is_reachable(self) -> bool:
+        """At least one battery reachable (as in the published aggregates)."""
+        aggregates = (self.data or {}).get("aggregates") or {}
+        return aggregates.get("reachable_devices", 0) > 0
+
+    @property
+    def answered_since_start(self) -> bool:
+        """At least one battery answered since the entry was loaded."""
+        return any(c.answered_since_start for c in self.device_coordinators.values())
+
+    @property
     def system_unique_id(self) -> str:
         """Prefix of the system entities' unique_id (sorted battery keys)."""
         return "_".join(sorted(str(key) for key in self.device_coordinators))

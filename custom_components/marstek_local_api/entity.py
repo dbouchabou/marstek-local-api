@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from homeassistant.components.sensor import SensorStateClass
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -75,8 +76,27 @@ class MarstekEntity(CoordinatorEntity):
 
     @property
     def _keeps_last_value(self) -> bool:
-        """Shows its last valid value when its category is stale (energy counters)."""
-        return False
+        """Energy counters keep their last valid value (no gaps in statistics)."""
+        return getattr(self.entity_description, "state_class", None) == (
+            SensorStateClass.TOTAL_INCREASING
+        )
+
+    @property
+    def available(self) -> bool:
+        """The only availability rule, battery and system entities alike.
+
+        Available while the battery (system: at least one battery) is
+        reachable. Energy counters stay available with their last valid
+        value once it (one of them) answered since start; the system
+        totals stay unknown until every battery answered (SystemCounters).
+        ``always_available`` entities (Last message received, Reachable,
+        mode buttons) always are.
+        """
+        if self.entity_description.always_available:
+            return True
+        if self._keeps_last_value:
+            return self.coordinator.answered_since_start
+        return self.coordinator.is_reachable
 
     def _value(self) -> Any:
         """Value of the entity; None (unknown) when its category is stale."""
@@ -109,10 +129,8 @@ class MarstekBatteryEntity(MarstekEntity):
     added to Home Assistant (disabled entities are never added): categories
     nobody reads are not polled (wifi, ble).
 
-    Available while the battery is reachable (coordinator.is_reachable),
-    re-evaluated at each due time of its clock, even without an answer.
-    Energy counters stay available with their last valid value once the
-    battery answered since start; ``always_available`` entities always are.
+    Availability (MarstekEntity.available) is re-evaluated at each due time
+    of the battery's clock, even without an answer.
     """
 
     coordinator: MarstekDataUpdateCoordinator
@@ -126,15 +144,6 @@ class MarstekBatteryEntity(MarstekEntity):
         super().__init__(
             coordinator, description, coordinator.device_id, battery_device_info(coordinator)
         )
-
-    @property
-    def available(self) -> bool:
-        """See the class docstring: the only availability rule of battery entities."""
-        if self.entity_description.always_available:
-            return True
-        if self._keeps_last_value:
-            return self.coordinator.answered_since_start
-        return self.coordinator.is_reachable
 
     async def async_added_to_hass(self) -> None:
         """Register the category of this entity."""
@@ -173,11 +182,6 @@ class MarstekSystemEntity(MarstekEntity):
             ),
         )
 
-    @property
-    def available(self) -> bool:
-        """Available while at least one battery is reachable."""
-        aggregates = (self.coordinator.data or {}).get("aggregates") or {}
-        return aggregates.get("reachable_devices", 0) > 0
 
 
 def battery_entities[EntityT: MarstekBatteryEntity, DescriptionT: MarstekEntityDescription](

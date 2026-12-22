@@ -556,11 +556,6 @@ class MarstekSensor(MarstekBatteryEntity, SensorEntity):
     entity_description: MarstekSensorEntityDescription
 
     @property
-    def _keeps_last_value(self) -> bool:
-        """Energy counters keep their last valid value (no gaps in statistics)."""
-        return self.entity_description.state_class == SensorStateClass.TOTAL_INCREASING
-
-    @property
     def native_value(self) -> Any:
         """Return the state of the sensor."""
         return self._value()

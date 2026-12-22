@@ -99,6 +99,9 @@ async def test_system_available_while_one_battery_is_reachable(full_hass, clock)
         _silent(api)
     await clock.advance(360)
     assert _state(hass, *soc).state == "unavailable"
+    # System energy counters keep their last valid value (Energy dashboard).
+    total = ("sensor", "bc2a33000001_bc2a33000002_bc2a33000003_system_total_grid_import")
+    assert _state(hass, *total).state == "6.0"
     _silent(FakeClient.instances[1], False)
     await clock.advance(120)
     assert _state(hass, *soc).state == "26.0"  # only the fresh battery counted

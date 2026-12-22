@@ -112,8 +112,8 @@ aujourd'hui 6 s + pause + 2ᵉ envoi (≈ 8 s), et jusqu'à ~40 s pour un change
   attribut : état du disjoncteur (les secondes depuis la dernière réponse sont le capteur « Last message
   received » : en attribut, elles écriraient un état à chaque publication). Valeur inconnue au démarrage
   tant que la batterie n'a pas répondu ni dépassé le seuil.
-- Toutes les entités de batterie (capteurs, capteurs binaires, boutons) passent indisponibles quand la
-  batterie n'est pas joignable (au lieu de garder indéfiniment la dernière valeur) ; les capteurs binaires
+- Toutes les entités de batterie (capteurs, capteurs binaires ; les boutons restent disponibles, voir
+  plus bas) passent indisponibles quand la batterie n'est pas joignable (au lieu de garder indéfiniment la dernière valeur) ; les capteurs binaires
   appliquent aussi la fraîcheur de leur catégorie (valeur inconnue si périmée), comme les capteurs.
 - Exceptions : les capteurs de compteurs d'énergie (`total_increasing`) restent disponibles avec leur
   dernière valeur valide tant que la batterie a répondu au moins une fois depuis le démarrage (évite des
@@ -122,7 +122,9 @@ aujourd'hui 6 s + pause + 2ᵉ envoi (≈ 8 s), et jusqu'à ~40 s pour un change
   un appui sur une entité indisponible, or S.I.M.B.A appuie sur « Auto mode » ; comme les services, ils
   essaient (fenêtre dégradée de B) et remontent « did not answer ».
 - Entités système : disponibles s'il y a au moins une batterie joignable ; les sommes ne prennent que les
-  batteries fraîches (comportement actuel).
+  batteries fraîches (comportement actuel). Leurs compteurs d'énergie suivent la même exception que
+  ceux des batteries (dernière valeur gardée), avec la règle de démarrage des totaux (inconnus tant que
+  chaque batterie n'a pas répondu, ou 30 min).
 
 ---
 
