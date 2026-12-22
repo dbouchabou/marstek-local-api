@@ -116,6 +116,9 @@ aujourd'hui 6 s + pause + 2ᵉ envoi (≈ 8 s), et jusqu'à ~40 s pour un change
 - Exceptions : les capteurs de compteurs d'énergie (`total_increasing`) restent disponibles avec leur
   dernière valeur valide tant que la batterie a répondu au moins une fois depuis le démarrage (évite des
   trous dans les statistiques d'énergie) ; « Last message received » reste disponible.
+  Les boutons de mode restent aussi disponibles (décision du 22/12) : Home Assistant ignore sans erreur
+  un appui sur une entité indisponible, or S.I.M.B.A appuie sur « Auto mode » ; comme les services, ils
+  essaient (fenêtre dégradée de B) et remontent « did not answer ».
 - Entités système : disponibles s'il y a au moins une batterie joignable ; les sommes ne prennent que les
   batteries fraîches (comportement actuel).
 

@@ -116,7 +116,7 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
   diagnostic) : la batterie a répondu il y a moins de 2,5 périodes de relevé (sa cadence mesurée) ;
   attributs `seconds_since_last_message` et `circuit_breaker` (`closed` / `open` / `half_open`).
   Toujours disponible lui-même.
-- Toutes les entités de batterie (capteurs, capteurs binaires, boutons) deviennent indisponibles quand
+- Les entités de batterie (capteurs, capteurs binaires) deviennent indisponibles quand
   la batterie n'est pas joignable, au lieu de garder leur dernière valeur indéfiniment. La disponibilité
   est réévaluée à chaque échéance de l'horloge, même sans réponse : avec un relevé toutes les 120 s,
   une batterie muette passe indisponible au 3ᵉ relevé manqué (360 s après sa dernière réponse).
@@ -125,9 +125,10 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
   valide dès que la batterie a répondu une fois depuis le démarrage (indisponibles avant : jamais de
   valeur en retard) ; « Last message received » et « Reachable » restent disponibles.
 - Entités système : disponibles tant qu'au moins une batterie est joignable.
-- Les services (`set_passive_mode`, créneaux) ne dépendent pas de la disponibilité : ils continuent
-  d'essayer une batterie injoignable (fenêtre dégradée de la fonction B) ; seuls les boutons de mode
-  deviennent indisponibles.
+- Les services (`set_passive_mode`, créneaux) et les boutons de mode ne dépendent pas de la
+  disponibilité : ils continuent d'essayer une batterie injoignable (fenêtre dégradée de la fonction B)
+  et remontent l'erreur « did not answer » si rien ne répond. Les boutons restent disponibles car Home
+  Assistant ignorerait sans erreur un appui (`button.press`) sur une entité indisponible.
 
 ### À savoir pour la mise à jour (lot 2)
 - Une nouvelle entité par batterie : `binary_sensor.<appareil>_reachable`. Les `unique_id`, `entity_id`

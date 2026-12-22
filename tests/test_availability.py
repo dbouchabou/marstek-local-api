@@ -59,7 +59,6 @@ async def test_battery_entities_unavailable_except_counters_and_diagnostics(full
         ("sensor", "battery_soc"),
         ("sensor", "operating_mode"),
         ("binary_sensor", "charging_enabled"),
-        ("button", "auto_mode_button"),
     ):
         assert _state(hass, platform, f"bc2a33000001_{key}").state == "unavailable", key
     # Energy counter: last valid value kept (no gap in the statistics).
@@ -82,7 +81,7 @@ async def test_binary_sensor_unknown_when_its_category_is_stale(full_hass, clock
     assert _state(hass, "binary_sensor", "bc2a33000001_charging_enabled").state == "on"
 
 
-async def test_unavailable_buttons_do_not_block_services(full_hass, clock):
+async def test_services_not_blocked_by_unreachability(full_hass, clock):
     from homeassistant.helpers import device_registry as dr
 
     hass = full_hass
@@ -90,7 +89,6 @@ async def test_unavailable_buttons_do_not_block_services(full_hass, clock):
     api = FakeClient.instances[0]
     _silent(api)
     await clock.advance(360)
-    assert _state(hass, "button", "bc2a33000001_auto_mode_button").state == "unavailable"
     device_id = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "bc2a33000001")}).id
     await hass.services.async_call(
         DOMAIN, "set_passive_mode", {"device_id": device_id, "power": 500, "duration": 60},
@@ -134,3 +132,25 @@ async def test_energy_never_goes_back_across_unreachability_and_restart(full_has
     seen.append(_state(hass, *total).state)
     numbers = [float(s) for s in seen if s not in ("unknown", "unavailable")]
     assert numbers == sorted(numbers) and numbers[-1] == 2.5
+
+
+async def test_mode_button_of_an_unreachable_battery_still_sends(full_hass, clock):
+    """S.I.M.B.A presses "Auto mode": never dropped silently, error if no answer."""
+    import pytest
+    from homeassistant.exceptions import HomeAssistantError
+
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    api = FakeClient.instances[0]
+    _silent(api)
+    await clock.advance(360)
+    button = _state(hass, "button", "bc2a33000001_auto_mode_button")
+    assert button.state != "unavailable"
+    await hass.services.async_call("button", "press", {"entity_id": button.entity_id}, blocking=True)
+    assert api.set_calls == [{"mode": "Auto", "auto_cfg": {"enable": 1}}]
+    api.set_result = None  # no answer at all
+    with pytest.raises(HomeAssistantError, match="did not answer"):
+        await hass.services.async_call(
+            "button", "press", {"entity_id": button.entity_id}, blocking=True
+        )
+    assert len(api.set_calls) == 2

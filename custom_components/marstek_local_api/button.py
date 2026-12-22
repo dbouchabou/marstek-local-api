@@ -34,9 +34,16 @@ def mode_config(mode: str) -> dict:
 
 @dataclass(frozen=True, kw_only=True)
 class MarstekButtonEntityDescription(MarstekEntityDescription, ButtonEntityDescription):
-    """Describes a mode button (``mode``: the mode it switches to)."""
+    """Describes a mode button (``mode``: the mode it switches to).
+
+    Always available: Home Assistant silently skips unavailable entities in
+    a button.press call, so a controller pressing a button of a battery that
+    does not answer would lose the press without an error. Like the services
+    it tries (degraded window) and raises "did not answer".
+    """
 
     mode: str
+    always_available: bool = True
 
 
 BUTTON_TYPES: tuple[MarstekButtonEntityDescription, ...] = (
