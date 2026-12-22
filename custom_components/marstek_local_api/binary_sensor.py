@@ -11,6 +11,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -42,7 +43,7 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
     MarstekBinarySensorEntityDescription(
         key="charging_enabled",
         name="Charging enabled",
-        device_class=BinarySensorDeviceClass.BATTERY_CHARGING,
+        # A permission, not a charging state: no BATTERY_CHARGING class.
         value_fn=lambda data: data.get("battery", {}).get("charg_flag", False),
         category="battery",
     ),
@@ -57,6 +58,8 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         key="bluetooth_connected",
         name="Bluetooth connected",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         value_fn=lambda data: data.get("ble", {}).get("state") == BLE_STATE_CONNECT,
         category="ble",
     ),

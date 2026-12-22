@@ -15,6 +15,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
+    EntityCategory,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
     UnitOfEnergy,
@@ -153,12 +154,6 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("battery", {}).get("error_code"),
         category="battery",
         capability="bat_electrical",
-    ),
-    MarstekSensorEntityDescription(
-        key="battery_discharge_flag",
-        name="Discharge flag",
-        value_fn=lambda data: data.get("battery", {}).get("dischrg_flag"),
-        category="battery",
     ),
     # Energy System sensors
     MarstekSensorEntityDescription(
@@ -306,15 +301,10 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         value_fn=lambda data: data.get("em", {}).get("total_power"),
         category="em",
     ),
-    MarstekSensorEntityDescription(
-        key="ct_parse_state",
-        name="CT parse state",
-        value_fn=lambda data: data.get("em", {}).get("parse_state"),
-        category="em",
-    ),
     # WiFi sensors
     MarstekSensorEntityDescription(
         key="wifi_rssi",
+        entity_category=EntityCategory.DIAGNOSTIC,
         name="WiFi signal strength",
         native_unit_of_measurement="dBm",
         device_class=SensorDeviceClass.SIGNAL_STRENGTH,
@@ -324,30 +314,40 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
     ),
     MarstekSensorEntityDescription(
         key="wifi_ssid",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="WiFi SSID",
         value_fn=lambda data: data.get("wifi", {}).get("ssid"),
         category="wifi",
     ),
     MarstekSensorEntityDescription(
         key="wifi_ip",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="WiFi IP address",
         value_fn=lambda data: data.get("wifi", {}).get("sta_ip"),
         category="wifi",
     ),
     MarstekSensorEntityDescription(
         key="wifi_gateway",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="WiFi gateway",
         value_fn=lambda data: data.get("wifi", {}).get("sta_gate"),
         category="wifi",
     ),
     MarstekSensorEntityDescription(
         key="wifi_subnet",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="WiFi subnet mask",
         value_fn=lambda data: data.get("wifi", {}).get("sta_mask"),
         category="wifi",
     ),
     MarstekSensorEntityDescription(
         key="wifi_dns",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="WiFi DNS server",
         value_fn=lambda data: data.get("wifi", {}).get("sta_dns"),
         category="wifi",
@@ -355,30 +355,39 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
     # Device info sensors
     MarstekSensorEntityDescription(
         key="device_model",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="Model",
         value_fn=lambda data: data.get("device", {}).get("device"),
         category="device",
     ),
     MarstekSensorEntityDescription(
         key="firmware_version",
+        entity_category=EntityCategory.DIAGNOSTIC,
         name="Firmware version",
         value_fn=lambda data: data.get("device", {}).get("ver"),
         category="device",
     ),
     MarstekSensorEntityDescription(
         key="ble_mac",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="Bluetooth MAC",
         value_fn=lambda data: data.get("device", {}).get("ble_mac"),
         category="device",
     ),
     MarstekSensorEntityDescription(
         key="wifi_mac",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="WiFi MAC",
         value_fn=lambda data: data.get("device", {}).get("wifi_mac"),
         category="device",
     ),
     MarstekSensorEntityDescription(
         key="device_ip",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        entity_registry_enabled_default=False,
         name="IP address",
         value_fn=lambda data: data.get("device", {}).get("ip"),
         category="device",
@@ -386,6 +395,7 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
     # Diagnostic sensors (Design Doc §556-576, §679-688)
     MarstekSensorEntityDescription(
         key="last_message_received",
+        entity_category=EntityCategory.DIAGNOSTIC,
         name="Last message received",
         native_unit_of_measurement=UnitOfTime.SECONDS,
         device_class=SensorDeviceClass.DURATION,
