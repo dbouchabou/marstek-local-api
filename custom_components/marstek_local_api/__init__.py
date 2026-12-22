@@ -39,8 +39,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> b
     )
 
     try:
+        # Sockets, saved counters (loaded before any value is published),
+        # battery coordinators: nothing here waits for a battery.
         await coordinator.async_setup()
-        await coordinator.async_config_entry_first_refresh()
 
         entry.runtime_data = MarstekRuntimeData(coordinator=coordinator)
         # Registry of loaded entries, so that services find their batteries.
@@ -52,6 +53,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> b
         # Forward platforms BEFORE registering the update listener, so an
         # options change cannot race a half-set-up entry.
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        # Entities exist and declared their categories: start every
+        # battery's clock (first poll in the background).
+        coordinator.async_start()
     except Exception:
         # No socket nor registered entry left behind by a failed setup.
         await _async_teardown(hass, entry, coordinator)

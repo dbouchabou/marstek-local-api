@@ -5,7 +5,6 @@ import pytest
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.marstek_local_api import button as btn
-from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api import services as svc
 from custom_components.marstek_local_api.const import DOMAIN
 from fakes import FakeApi, make, make_system, run
@@ -73,22 +72,6 @@ async def test_publication_reaches_battery_and_system(hass):
     # first, then the system (aggregates).
     assert notified == [("battery", "Passive"), ("system", "Passive")] * 2
     assert api.calls[-1] == "mode"
-    multi._unschedule_refresh()
-
-
-async def test_system_cycle_notifies_battery_entities_once_at_the_end(hass, monkeypatch):
-    monkeypatch.setattr(co, "STAGGER_MIN_STEP", 0)
-    monkeypatch.setattr(co, "STAGGER_MAX_STEP", 0)
-    a, b = make(hass, FakeApi(), "a"), make(hass, FakeApi(), "b")
-    multi = make_system(hass, a, b)
-    order = []
-    a.async_add_listener(lambda: order.append(("a", len(b.api.calls))))
-    b.async_add_listener(lambda: order.append(("b", len(a.api.calls))))
-    await multi.async_refresh()
-    # Both batteries polled before any entity is refreshed (same moment as
-    # before the refactor: the end of the system cycle).
-    assert order == [("a", 5), ("b", 5)]
-    multi._unschedule_refresh()
 
 
 async def test_button_sends_one_command(hass):

@@ -1,6 +1,7 @@
 """Service helpers for the Marstek Local API integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import time
 
@@ -240,8 +241,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         else:
             targets = list(entries.values())
 
-        for entry in targets:
-            await _async_refresh_entry(entry)
+        await asyncio.gather(*(_async_refresh_entry(entry) for entry in targets))
 
     hass.services.async_register(
         DOMAIN,
@@ -327,9 +327,10 @@ async def async_unload_services(hass: HomeAssistant) -> None:
 
 
 async def _async_refresh_entry(entry: MarstekConfigEntry) -> None:
-    """One full poll of every battery of an entry (all tiers), then one publication."""
-    coordinator = entry.runtime_data.coordinator
+    """Full poll of every battery of an entry, now and in parallel.
+
+    Each battery publishes as soon as its own poll ends; the fixed-rate
+    clocks are not moved.
+    """
     _LOGGER.debug("Requesting sync for entry %s", entry.entry_id)
-    for device_coordinator in coordinator.device_coordinators.values():
-        device_coordinator.force_full_poll()
-    await coordinator.async_request_refresh()
+    await entry.runtime_data.coordinator.async_sync()

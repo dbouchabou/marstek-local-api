@@ -113,24 +113,29 @@ def test_combined_state():
     assert co._combined_state(["charging", "charging"]) == "charging"
 
 
-async def test_publish_keeps_schedule(hass):
+async def test_publications_never_move_the_clock(hass, clock):
     battery = make(hass, FakeApi(ES, BAT))
     c = make_system(hass, battery)
+    battery.async_start()
+    await hass.async_block_till_done(wait_background_tasks=True)
     notified = []
     c.async_add_listener(lambda: notified.append(1))
-    scheduled = c._unsub_refresh
-    assert scheduled is not None
-    c.async_set_updated_data({"x": 1})
-    assert c.data == {"x": 1} and notified == [1] and c.last_update_success
-    assert c._unsub_refresh is scheduled  # next poll not postponed
-    c._unschedule_refresh()
+    due = [t["next"] for t in clock.active()]
+    for _ in range(10):  # mode changes every few seconds
+        battery._publish()
+    assert len(notified) == 10 and c.last_update_success
+    assert [t["next"] for t in clock.active()] == due  # next poll not postponed
+    await battery.async_stop()
 
 
-async def test_battery_coordinator_has_no_timer_of_its_own(hass):
-    """Entities listen to their battery; the system still does the polling."""
+async def test_no_end_plus_interval_timer(hass):
+    """DataUpdateCoordinator's timer (end + interval) is used by nobody."""
     battery = make(hass, FakeApi(ES, BAT))
+    system = make_system(hass, battery)
     battery.async_add_listener(lambda: None)
+    system.async_add_listener(lambda: None)
     assert battery.update_interval is None and battery._unsub_refresh is None
+    assert system.update_interval is None and system._unsub_refresh is None
     assert battery.scan_interval == 120  # tiers still follow the scan interval
 
 
@@ -165,16 +170,17 @@ async def test_one_battery_entry_version_stored_at_top_level(hass):
     assert entry.data == {"host": "192.0.2.1", "ble_mac": "aa", "device": "VenusE 3.0", "firmware": 152}
 
 
-async def test_publications_do_not_postpone_counter_save(hass, monkeypatch):
-    monkeypatch.setattr(co, "STAGGER_MIN_STEP", 0)
-    monkeypatch.setattr(co, "STAGGER_MAX_STEP", 0)
-    m = make_system(hass, make(hass, FakeApi(ES, BAT), "a"), entry_id="e4")
+async def test_counter_save_never_postponed_by_publications(hass, monkeypatch):
+    """Three batteries publishing all the time: one save a minute still happens."""
+    batteries = [make(hass, FakeApi(ES, BAT), mac) for mac in ("a", "b", "c")]
+    m = make_system(hass, *batteries, entry_id="e4")
     saves = []
-    monkeypatch.setattr(m._store, "async_delay_save", lambda fn, delay: saves.append(delay))
-    m.data = await m._async_update_data()
-    assert len(saves) == 1  # a poll cycle schedules the save
-    for _ in range(10):  # mode changes every minute
-        m.async_publish()
-    assert len(saves) == 1  # not rescheduled, so not postponed
-    m.data = await m._async_update_data()
-    assert len(saves) == 2
+    monkeypatch.setattr(m._store, "async_delay_save", lambda fn, delay: saves.append((fn, delay)))
+    for _ in range(30):  # polls, mode changes, read-backs of the three
+        for battery in batteries:
+            battery._publish()
+    assert [delay for _fn, delay in saves] == [60]  # scheduled once, not restarted
+    data = saves[0][0]()  # the Store writes after 60 s
+    assert set(data["devices"]) == {"a", "b", "c"}
+    batteries[0]._publish()
+    assert len(saves) == 2  # the next minute's save

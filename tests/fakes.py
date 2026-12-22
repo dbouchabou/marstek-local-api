@@ -148,11 +148,14 @@ class FakeClient(FakeApi):
 
     instances: list["FakeClient"] = []
     answers: dict[str, dict] = {}
+    gates_at_start: dict[str, str] = {}  # host -> read that never answers
 
     def __init__(self, hass, host=None, remote_port=30000, **_kwargs):
         super().__init__(device=dict(FakeClient.answers[host]))
         self.host = host
         self.disconnected = False
+        if host in FakeClient.gates_at_start:
+            self.gates[FakeClient.gates_at_start[host]] = asyncio.Event()
         FakeClient.instances.append(self)
 
     async def connect(self):
@@ -160,6 +163,51 @@ class FakeClient(FakeApi):
 
     async def disconnect(self):
         self.disconnected = True
+
+
+class FakeClock:
+    """Simulated time for the batteries' fixed-rate clocks.
+
+    Replaces async_track_time_interval and the time module of the
+    coordinator: ``advance`` moves time and fires every due time on the way,
+    like Home Assistant's async_fire_time_changed.
+    """
+
+    def __init__(self) -> None:
+        self.now = 1_800_000_000.0
+        self.timers: list[dict] = []
+
+    def time(self) -> float:
+        return self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def track(self, hass, action, interval, *, name=None, cancel_on_shutdown=None):
+        timer = {"action": action, "interval": interval.total_seconds(),
+                 "next": self.now + interval.total_seconds(), "active": True, "name": name}
+        self.timers.append(timer)
+
+        def unsub():
+            timer["active"] = False
+
+        return unsub
+
+    def active(self) -> list[dict]:
+        return [t for t in self.timers if t["active"]]
+
+    async def advance(self, seconds: float) -> None:
+        target = self.now + seconds
+        while due := [t for t in self.active() if t["next"] <= target]:
+            timer = min(due, key=lambda t: t["next"])
+            self.now = timer["next"]
+            timer["next"] += timer["interval"]
+            timer["action"](None)
+            for _ in range(20):  # let the started polls run until they wait
+                await asyncio.sleep(0)
+        self.now = target
+        for _ in range(20):
+            await asyncio.sleep(0)
 
 
 class FakeEntry:
@@ -207,9 +255,12 @@ async def run(c):
 
 async def setup_entry(
     hass, data, options=None, unique_id="marstek-test",
-    state=config_entries.ConfigEntryState.LOADED,
+    state=config_entries.ConfigEntryState.LOADED, wait=True,
 ):
-    """Add and set up a Marstek config entry; batteries answer as configured."""
+    """Add and set up a Marstek config entry; batteries answer as configured.
+
+    ``wait``: also wait for the batteries' first polls (background tasks).
+    """
     for device in data.get("devices", [data]):
         FakeClient.answers[device["host"]] = {
             "device": device["device"],
@@ -223,6 +274,7 @@ async def setup_entry(
         unique_id=unique_id, discovery_keys={}, subentries_data=None,
     )
     await hass.config_entries.async_add(entry)
-    await hass.async_block_till_done()
+    # First polls run in the background.
+    await hass.async_block_till_done(wait_background_tasks=wait)
     assert entry.state is state
     return entry

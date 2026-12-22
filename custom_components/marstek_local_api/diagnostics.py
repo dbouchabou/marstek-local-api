@@ -74,7 +74,7 @@ def _battery_snapshot(coordinator: MarstekDataUpdateCoordinator) -> dict[str, An
         "device_name": coordinator.name,
         "target_interval": coordinator.scan_interval,
         "measured_interval": coordinator.actual_interval,
-        "update_count": coordinator.update_count,
+        "poll_count": coordinator.update_count,
         "last_update_started": coordinator.last_update_start,
         "seconds_since_last_message": coordinator.seconds_since_last_message(),
         "seconds_since_last_read": _seconds_ago(coordinator.category_last_read, now),
@@ -111,9 +111,8 @@ async def async_get_config_entry_diagnostics(
                 "has_system_device": coordinator.has_system_device,
             },
             "system": {
-                "requested_interval": coordinator.update_interval.total_seconds()
-                if coordinator.update_interval else None,
-                "update_count": coordinator.update_count,
+                "requested_interval": coordinator.scan_interval,
+                "publication_count": coordinator.update_count,
                 "aggregates": system_data.get("aggregates"),
             },
             # A list, not a dict keyed by MAC: keys are not redacted.

@@ -6,15 +6,15 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
-import random
 import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -60,12 +60,6 @@ from .sanitize import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Staggering: spread the start of each device's polling cycle so multiple
-# batteries do not all hammer their respective UDP stacks at the same instant
-# (which can starve concurrent channels like CT/EM on the firmware side).
-STAGGER_MIN_STEP = 0.5
-STAGGER_MAX_STEP = 3.0
 
 # Polling tiers, in multiples of the scan interval. Scheduling is time based,
 # so an out-of-cycle refresh (button, service) never shifts the tiers.
@@ -166,12 +160,14 @@ def mode_state_from_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 class _KeepPollSchedule:
-    """Publish data without postponing the next scheduled poll.
+    """Publish data without touching any refresh schedule or pending request.
 
-    DataUpdateCoordinator.async_set_updated_data restarts the refresh timer.
-    Mode changes (buttons, services, automations calling them every minute)
-    publish cached data; with the stock behaviour the batteries were then
-    never polled again.
+    DataUpdateCoordinator.async_set_updated_data restarts the refresh timer
+    and cancels a pending refresh request. Mode changes (buttons, services,
+    automations calling them every minute) publish cached data: with the
+    stock behaviour the batteries were once never polled again. Polls now
+    follow each battery's own fixed-rate clock, which publications never
+    move; this keeps pending update_entity requests too.
     """
 
     def async_set_updated_data(self, data: dict[str, Any]) -> None:
@@ -202,11 +198,14 @@ def loaded_entries(hass: HomeAssistant) -> dict[str, MarstekConfigEntry]:
 
 
 class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
-    """Polls the batteries of one config entry and computes the system values.
+    """The batteries of one config entry, and the system values.
 
     One coordinator type whatever the number of batteries: a one-battery
     entry is a list of one. The "Marstek System" device and its aggregate
     entities only exist for multi-battery entries (``has_system_device``).
+    It polls nothing and has no timer: each battery polls on its own clock
+    and the system recomputes its aggregates at each battery publication,
+    with the latest fresh values of the others.
     """
 
     def __init__(
@@ -229,14 +228,10 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._store: Store = Store(
             hass, STORAGE_VERSION, f"{DOMAIN}.{config_entry.entry_id}"
         )
+        self._save_pending = False
+        self._scan_interval = scan_interval
 
-        super().__init__(
-            hass,
-            _LOGGER,
-            config_entry=config_entry,
-            name="Marstek System",
-            update_interval=timedelta(seconds=scan_interval),
-        )
+        super().__init__(hass, _LOGGER, config_entry=config_entry, name="Marstek System")
 
     async def async_setup(self) -> None:
         """Set up one coordinator per battery and restore saved counters."""
@@ -276,14 +271,29 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 "Failed to connect to Marstek device(s) at "
                 + ", ".join(battery.host for battery in self.batteries)
             )
+        # Entities are created at once, before any battery answered.
+        self.data = self._build_data()
+
+    @callback
+    def async_start(self) -> None:
+        """Start every battery's clock; nothing waits for a battery."""
+        for coordinator in self.device_coordinators.values():
+            coordinator.async_start()
+
+    async def async_sync(self) -> None:
+        """Full poll of every battery now, each on its own (request_data_sync)."""
+        await asyncio.gather(
+            *(coordinator.async_sync() for coordinator in self.device_coordinators.values())
+        )
 
     async def async_close(self) -> None:
         """Stop every coordinator and close every socket (entry unload).
 
-        Order matters: stop polling first, then close.
+        Order matters: stop polling (clock and running polls) first, then close.
         """
         for coordinator in self.device_coordinators.values():
             try:
+                await coordinator.async_stop()
                 await coordinator.async_shutdown()
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Error shutting down device coordinator: %s", err)
@@ -298,8 +308,8 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     @property
     def scan_interval(self) -> float:
-        """Nominal seconds between two poll cycles."""
-        return self.update_interval.total_seconds() if self.update_interval else DEFAULT_SCAN_INTERVAL
+        """Nominal seconds between two polls of a battery."""
+        return self._scan_interval
 
     @property
     def system_unique_id(self) -> str:
@@ -312,12 +322,6 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             device_supports(coordinator.device_model, capability)
             for coordinator in self.device_coordinators.values()
         )
-
-    def _compute_stagger_step(self) -> float:
-        """Spread N devices over roughly scan_interval / 5, within bounds."""
-        n = max(1, len(self.device_coordinators))
-        raw = self.scan_interval / (n * 5)
-        return max(STAGGER_MIN_STEP, min(STAGGER_MAX_STEP, raw))
 
     def _calculate_aggregates(self) -> dict[str, Any]:
         """Calculate aggregate values across all devices.
@@ -393,63 +397,36 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         }
 
     def async_publish(self) -> None:
-        """Publish the current device data without polling the batteries.
-
-        No counter save here: a publication (mode change) does not change
-        the counters, and Store.async_delay_save restarts its delay on each
-        call, so a command every minute would postpone the save until stop.
-        Counters are saved after each poll cycle (_async_update_data).
-        """
+        """Recompute and publish the system values (a battery published)."""
+        self.update_count += 1
         self.async_set_updated_data(self._build_data())
-
-    def _schedule_save(self) -> None:
-        """Persist counters (debounced) so totals survive restarts."""
-        self._store.async_delay_save(
-            lambda: {
-                "system": self.system_counters.export_state(),
-                "devices": {
-                    mac: coordinator.sanitizer.export_state()
-                    for mac, coordinator in self.device_coordinators.items()
-                },
-            },
-            STORAGE_SAVE_DELAY,
-        )
+        self._schedule_save()
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Update data from all batteries with staggered start times."""
-        coordinators_items = list(self.device_coordinators.items())
-        stagger_step = self._compute_stagger_step()
+        """Refresh of a system entity (update_entity): recompute, poll nothing."""
+        return self._build_data()
 
-        async def update_device(
-            idx: int,
-            mac: str,
-            coordinator: MarstekDataUpdateCoordinator,
-        ) -> None:
-            try:
-                offset = idx * stagger_step + random.uniform(0, 0.5)
-                if offset > 0:
-                    await asyncio.sleep(offset)
-                # The battery's own polling path (breaker, no overlap); the
-                # publication waits for the end of the cycle (below).
-                await coordinator.async_poll()
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.error("Error updating device %s: %s", mac, err)
+    def _schedule_save(self) -> None:
+        """Persist counters so totals survive restarts.
 
-        await asyncio.gather(
-            *(update_device(idx, mac, coord) for idx, (mac, coord) in enumerate(coordinators_items)),
-            return_exceptions=True,
-        )
+        At most one write per STORAGE_SAVE_DELAY, never postponed: while a
+        save is pending, publications (three batteries, mode changes) do
+        not call Store.async_delay_save again, which would restart its delay.
+        """
+        if self._save_pending:
+            return
+        self._save_pending = True
+        self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
 
-        # Each battery's entities, then (by returning) the system's: same
-        # moment as before, at the end of the cycle. A silent battery's
-        # entities are refreshed too, so their freshness is re-evaluated.
-        for coordinator in self.device_coordinators.values():
-            coordinator.async_notify()
-
-        self.update_count += 1
-        data = self._build_data()
-        self._schedule_save()
-        return data
+    def _data_to_save(self) -> dict[str, Any]:
+        self._save_pending = False
+        return {
+            "system": self.system_counters.export_state(),
+            "devices": {
+                mac: coordinator.sanitizer.export_state()
+                for mac, coordinator in self.device_coordinators.items()
+            },
+        }
 
 
 def _combined_state(states: list[str | None]) -> str | None:
@@ -481,8 +458,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     ) -> None:
         """Initialize the coordinator.
 
-        No refresh timer of its own (``update_interval`` None): the system
-        coordinator polls the batteries; ``scan_interval`` sets the tiers.
+        Its own fixed-rate clock (async_start) polls the battery every
+        ``scan_interval`` seconds, start to start; DataUpdateCoordinator's
+        timer (end + interval) is not used (``update_interval`` None).
         """
         self.api = api
         self.battery = battery
@@ -507,6 +485,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._force_full_poll = False
         self._full_poll = False  # the running poll reads every category
         self._poll_lock = asyncio.Lock()
+        self._last_scheduled_start: float | None = None
+        self._unsub_clock: CALLBACK_TYPE | None = None
+        self._tasks: set[asyncio.Task] = set()
         self._category_users: dict[str, int] = {}
 
         options = config_entry.options if config_entry is not None else {}
@@ -915,23 +896,80 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if read_back:
             self.schedule_mode_read_back(mode)
 
+    # ---- own clock -------------------------------------------------------
+
+    @callback
+    def async_start(self) -> None:
+        """Poll now, then every scan_interval seconds measured start to start.
+
+        The first poll runs in the background: setup never waits for a
+        battery, and a silent battery keeps being polled (circuit breaker).
+        """
+        self._unsub_clock = async_track_time_interval(
+            self.hass,
+            self._async_on_clock,
+            timedelta(seconds=self.scan_interval),
+            name=f"{self.name} poll",
+            cancel_on_shutdown=True,
+        )
+        self._async_on_clock(None)
+
+    @callback
+    def _async_on_clock(self, _now: Any) -> None:
+        """Due time of the clock: poll, unless the previous poll still runs."""
+        if self._poll_lock.locked():
+            _LOGGER.debug("%s: previous poll still running, due time skipped", self.name)
+            return
+        self._async_spawn(self._async_poll_and_publish(scheduled=True), "poll")
+
+    def _async_spawn(self, coro: Any, what: str) -> None:
+        """Background task of this battery, cancelled by async_stop."""
+        task = self.hass.async_create_background_task(coro, f"{self.name} {what}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def async_stop(self) -> None:
+        """Stop the clock and cancel running polls (entry unload)."""
+        if self._unsub_clock is not None:
+            self._unsub_clock()
+            self._unsub_clock = None
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def async_sync(self) -> None:
+        """Full poll now (request_data_sync), after a running one; clock unchanged."""
+        self.force_full_poll()
+        await self._async_poll_and_publish(wait=True)
+
+    async def _async_poll_and_publish(self, *, scheduled: bool = False, wait: bool = False) -> None:
+        """Poll, then publish: this battery's entities, then the system."""
+        try:
+            await self.async_poll(scheduled=scheduled, wait=wait)
+        except Exception as err:  # noqa: BLE001  first poll without answer
+            _LOGGER.warning("%s: poll failed: %s", self.name, err)
+        # Also when skipped (breaker): freshness is evaluated again.
+        self._publish()
+
     async def _async_update_data(self) -> dict[str, Any]:
         """Refresh of this coordinator (update_entity): poll, then the system.
 
-        Same path as the system cycle (async_poll); the system recomputes
-        its aggregates from the new values. Listeners of this battery are
+        Same path as the clock (async_poll); the system recomputes its
+        aggregates from the new values. Listeners of this battery are
         notified by DataUpdateCoordinator with the returned data.
         """
         if await self.async_poll() and self._publisher is not None:
             self._publisher()
         return self.data
 
-    async def async_poll(self) -> bool:
+    async def async_poll(self, *, scheduled: bool = False, wait: bool = False) -> bool:
         """Poll this battery once: the only way its data is read.
 
         Skipped (False) while the circuit breaker is open (it lets one probe
-        through every probe interval) or while a poll of this battery is
-        running: two polls never overlap. Publishes nothing.
+        through every probe interval). Two polls never overlap: one asked
+        while another runs is skipped, or with ``wait`` runs after it.
+        ``scheduled``: due time of the clock (measured cadence). Publishes
+        nothing.
         """
         if not self.api.is_available:
             _LOGGER.debug(
@@ -939,7 +977,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 self.device_id, self.api.consecutive_failures,
             )
             return False
-        if self._poll_lock.locked():
+        if self._poll_lock.locked() and not wait:
             _LOGGER.debug("%s: poll already running, not started again", self.name)
             return False
         async with self._poll_lock:
@@ -947,12 +985,12 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             # (_category_due) and to the next one (flag left set).
             self._full_poll, self._force_full_poll = self._force_full_poll, False
             try:
-                self.data = await self._poll()
+                self.data = await self._poll(scheduled)
             finally:
                 self._full_poll = False
         return True
 
-    async def _poll(self) -> dict[str, Any]:
+    async def _poll(self, scheduled: bool = False) -> dict[str, Any]:
         """Fetch data from the API with time-based polling tiers.
 
         Inter-command spacing is handled by MarstekUDPClient's request_delay
@@ -962,14 +1000,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         is_first_update = self.update_count == 0
         try:
             now = time.time()
-            if self._last_update_start is not None:
-                measured = now - self._last_update_start
-                # Ignore out-of-cycle refreshes (buttons, services).
-                if measured >= self.scan_interval * 0.8:
+            if scheduled:
+                # Real cadence, start to start of the clock's polls (a
+                # skipped due time shows); other polls (sync) do not count.
+                if self._last_scheduled_start is not None:
+                    measured = now - self._last_scheduled_start
                     self._actual_interval = (
                         measured if self._actual_interval is None
                         else 0.8 * self._actual_interval + 0.2 * measured
                     )
+                self._last_scheduled_start = now
             self._last_update_start = now
 
             successes = 0
@@ -983,12 +1023,17 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             if is_first_update:
                 successes += await self._fetch_device_info(kwargs(), logging.WARNING)
 
-            # Fast tier, every cycle: energy system and battery.
-            successes += await self._fetch("es", self.api.get_es_status, kwargs())
-            successes += await self._fetch("battery", self.api.get_battery_status, kwargs())
+            # Fast tier, every cycle: energy system, then battery. When
+            # ES.GetStatus gets no answer (after its attempts) the battery is
+            # not answering: the rest of this poll is abandoned.
+            es_read = await self._fetch("es", self.api.get_es_status, kwargs())
+            successes += es_read
+            if not es_read:
+                _LOGGER.debug("%s: no ES.GetStatus answer, rest of the poll abandoned", self.name)
+            else:
+                successes += await self._fetch("battery", self.api.get_battery_status, kwargs())
 
-            # Medium tier, each category when due.
-            if successes or not is_first_update:
+                # Medium tier, each category when due.
                 for category, request, enabled in (
                     # EM.GetStatus can be disabled when CT data comes from
                     # elsewhere (poll_em option).
@@ -1002,8 +1047,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                     if enabled and self._category_due(category, now):
                         successes += await self._fetch(category, request, kwargs())
 
-            # Slow tier, each category when due; wifi/ble only when used.
-            if successes:
+                # Slow tier, each category when due; wifi/ble only when used.
                 if not is_first_update and self._category_due("device", now):
                     successes += await self._fetch_device_info(kwargs(), logging.DEBUG)
                 for category, request in (

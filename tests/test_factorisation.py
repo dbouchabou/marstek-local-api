@@ -4,7 +4,7 @@ import json
 
 import pytest
 from homeassistant import config_entries
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from custom_components.marstek_local_api import coordinator as co
@@ -177,32 +177,32 @@ async def test_update_entity_recomputes_system(full_hass):
     assert hass.states.get(_entity_id(hass, "sensor", "bc2a33000001_grid_power")).state == "1000.0"
 
 
-async def test_no_overlapping_polls_of_one_battery(full_hass):
+async def test_no_overlapping_polls_of_one_battery(full_hass, clock):
     hass = full_hass
-    entry = await setup_entry(hass, THREE)
+    await setup_entry(hass, THREE)
     api = FakeClient.instances[0]
     api.calls.clear()
     gate = api.gates["es"] = asyncio.Event()
-    cycle = hass.async_create_task(entry.runtime_data.coordinator.async_refresh())
-    while "es" not in api.calls:
-        await asyncio.sleep(0)
-    # A refresh of the same battery during the cycle's poll is not started.
+    await clock.advance(120)  # due time: the poll waits for ES.GetStatus
+    assert api.calls == ["es"]
+    # A refresh of the same battery during that poll is not started.
     await _update_entity(hass, _entity_id(hass, "sensor", "bc2a33000001_battery_soc"))
     gate.set()
-    await cycle
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert api.calls.count("es") == 1
 
 
-async def test_failed_first_refresh_leaves_nothing_behind(full_hass, monkeypatch):
+async def test_failed_start_leaves_nothing_behind(full_hass, monkeypatch):
     hass = full_hass
 
-    async def fail(self):
-        raise ConfigEntryNotReady("first refresh failed")
+    def fail(self):
+        raise RuntimeError("start failed")
 
-    monkeypatch.setattr(co.MarstekSystemCoordinator, "async_config_entry_first_refresh", fail)
-    await setup_entry(hass, THREE, state=config_entries.ConfigEntryState.SETUP_RETRY)
+    monkeypatch.setattr(co.MarstekSystemCoordinator, "async_start", fail)
+    await setup_entry(hass, THREE, state=config_entries.ConfigEntryState.SETUP_ERROR)
     assert FakeClient.instances and all(api.disconnected for api in FakeClient.instances)
     assert not hass.data.get(DOMAIN)
+    assert not hass.services.has_service(DOMAIN, "set_passive_mode")
 
 
 async def test_failed_platform_setup_leaves_nothing_behind(full_hass, monkeypatch):
@@ -230,6 +230,6 @@ async def test_one_battery_counters_survive_a_restart(full_hass, monkeypatch):
     # After the restart the battery sends a glitched counter (0 Wh).
     monkeypatch.setattr(fakes, "ES", {**fakes.ES, "total_grid_input_energy": 0})
     assert await hass.config_entries.async_reload(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert FakeClient.instances[-1].values["es"]["total_grid_input_energy"] == 0
     assert hass.states.get(total).state == "2.0"

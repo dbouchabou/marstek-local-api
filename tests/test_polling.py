@@ -190,3 +190,21 @@ async def test_refresh_skipped_during_a_poll_publishes_nothing(hass):
     assert published == []
     gate.set()
     await poll
+
+
+async def test_async_sync_during_a_poll(hass):
+    """request_data_sync path while a poll waits: that poll ends with every
+    category, then a full poll follows at once (no waiting for the clock)."""
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    _age(c, 120)
+    api.calls.clear()
+    gate = api.gates["es"] = asyncio.Event()
+    poll = asyncio.create_task(c.async_poll())
+    await asyncio.sleep(0)
+    sync = asyncio.create_task(c.async_sync())
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(poll, sync)
+    assert api.calls == ["es", "bat", "em", "mode", "device"] * 2

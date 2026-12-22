@@ -23,7 +23,7 @@ from homeassistant.setup import async_setup_component  # noqa: E402
 
 import custom_components.marstek_local_api as integration  # noqa: E402
 from custom_components.marstek_local_api import coordinator as co  # noqa: E402
-from fakes import FakeClient  # noqa: E402
+from fakes import FakeClient, FakeClock  # noqa: E402
 
 
 class FakeConfigEntries:
@@ -67,10 +67,18 @@ async def full_hass(tmp_path, monkeypatch):
     assert await async_setup_component(instance, "homeassistant", {})
     FakeClient.instances = []
     FakeClient.answers = {}
+    FakeClient.gates_at_start = {}
     for module in (co, integration):
         monkeypatch.setattr(module, "MarstekUDPClient", FakeClient, raising=False)
-    monkeypatch.setattr(co, "STAGGER_MIN_STEP", 0, raising=False)
-    monkeypatch.setattr(co, "STAGGER_MAX_STEP", 0, raising=False)
     yield instance
     await instance.async_stop(force=True)
 
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Simulated time and clocks for the battery coordinators."""
+    fake = FakeClock()
+    monkeypatch.setattr(co, "async_track_time_interval", fake.track)
+    monkeypatch.setattr(co, "time", fake)
+    return fake
