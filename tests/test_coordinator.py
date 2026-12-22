@@ -140,3 +140,16 @@ async def test_identity_warned_once(hass, caplog):
         for _ in range(3):
             c._check_identity(api.device)
     assert sum("answers with MAC" in r.message for r in caplog.records) == 1
+
+
+async def test_skip_reload_cleared_when_entry_unchanged(hass):
+    entry = _Entry("e3", {"devices": [{"ble_mac": "aa", "device": "VenusE 3.0", "firmware": 151}]})
+    hass.data[DOMAIN] = {"e3": {}}
+    c = co.MarstekDataUpdateCoordinator(hass, FakeApi(), "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "aa")
+    # Version differs from the coordinator, but the entry already holds it.
+    c._update_device_version({"device": "VenusE 3.0", "ver": 151})
+    assert hass.config_entries.updates == []
+    assert "skip_reload" not in hass.data[DOMAIN]["e3"]
+    # A real change keeps the flag for the update listener.
+    c._update_device_version({"device": "VenusE 3.0", "ver": 152})
+    assert hass.config_entries.updates and hass.data[DOMAIN]["e3"]["skip_reload"] is True

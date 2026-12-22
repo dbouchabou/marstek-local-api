@@ -585,7 +585,11 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         entry_data = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
         if entry_data is not None:
             entry_data["skip_reload"] = True
-        self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
+        updated = self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
+        if not updated and entry_data is not None:
+            # Nothing changed, so no update listener will consume the flag:
+            # left set, it would swallow the next real reload.
+            entry_data.pop("skip_reload", None)
 
     def _store_device_info(self, device_info: dict) -> None:
         self._store_category("device", device_info)
