@@ -76,6 +76,20 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
 - Effets : une batterie muette abandonne son relevé après 6 s (au lieu d'environ 14 s) ; un
   `request_data_sync` visant une batterie muette dure d'autant moins ; un échec compte toujours une
   fois par commande pour le disjoncteur.
+- Batterie muette (disjoncteur ouvert ou en essai de reprise) : un changement de mode se fait en une
+  seule fenêtre de 12 s avec une trame toutes les 4 s (`RESEND_INTERVAL_DEGRADED`), au lieu de 12 trames
+  en 23,5 s ; erreur « did not answer » si rien ne répond ; une réponse referme le disjoncteur.
+- Réponse tardive (arrivée après l'échec de la commande) : comptée à part (`late_responses`,
+  `*_late_total`) ; pour `ES.SetMode`, ligne INFO « Late answer to ES.SetMode… » et relecture du mode
+  (la batterie a pu appliquer un mode annoncé « sans réponse »).
+- Une réponse arrivée pendant la pause entre deux fenêtres termine la commande sans nouvelle trame.
+  Les datagrammes sans identifiant de message entier sont ignorés. Une commande interrompue par le
+  déchargement ne compte pas d'échec au disjoncteur.
+- Diagnostics : `total_attempts`, `*_request_total` et `*_success_rate` comptent désormais des
+  fenêtres d'attente (une commande = 1 fenêtre, 2 pour `ES.SetMode`) et non plus des envois : ils ne
+  sont pas comparables à ceux du lot 1. Les envois répétés sont dans `total_resends` / `*_resend_total`.
+- L'écart minimal de 2 s entre deux trames concerne le client de chaque batterie de l'intégration ;
+  la découverte et la validation du formulaire de configuration utilisent leur propre client.
 
 ### Modifié (fonction C — mode lu à chaque relevé)
 - `ES.GetMode` est lu à chaque relevé pour les batteries de firmware ≥ 150
