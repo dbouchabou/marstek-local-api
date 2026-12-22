@@ -61,6 +61,19 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
   `request_data_sync` visant une batterie muette dure d'autant moins ; un échec compte toujours une
   fois par commande pour le disjoncteur.
 
+### Modifié (fonction C — mode lu à chaque relevé)
+- `ES.GetMode` est lu à chaque relevé pour les batteries de firmware ≥ 150
+  (`MODE_EVERY_CYCLE_MIN_FIRMWARE`) ; en dessous (V148, signalé sensible à cette lecture), il reste au
+  palier moyen (~10 min). L'option `poll_mode` désactive toujours la lecture du mode. Le firmware pris
+  en compte est celui connu au moment du relevé : une mise à jour 148 → 151 bascule sans redémarrage.
+- Un retour spontané en Auto (application, cloud, firmware) est vu au relevé suivant (≤ 2 min au lieu de
+  ≤ 10 min), avec l'événement `marstek_local_api_mode_changed` et la ligne « Mode change not commanded ».
+- Relecture après une commande : toujours seulement si le mode commandé diffère du dernier mode lu, et,
+  quand le mode est lu à chaque relevé, seulement si le prochain relevé de l'horloge de la batterie est
+  dans plus de 20 s (`MODE_READ_BACK_MIN_DELAY`).
+- Coût : 24 lectures `ES.GetMode` de plus par heure et par batterie de firmware ≥ 150 (30 par heure au
+  lieu de 6 avec un relevé toutes les 120 s), soit 48 de plus chez Olivier (Bureau 151, Cellier 150).
+
 ## [Lot 1 — corrections sûres] — 22/12/2026
 
 Déployé le 22/12/2026 à 14 h 45 sur l'installation de référence (Home Assistant 2026.12.2,
