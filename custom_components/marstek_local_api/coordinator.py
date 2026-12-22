@@ -968,7 +968,6 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         The first poll runs in the background: setup never waits for a
         battery, and a silent battery keeps being polled (circuit breaker).
         """
-        self._next_poll_at = time.time() + self.scan_interval
         self._unsub_clock = async_track_time_interval(
             self.hass,
             self._async_on_clock,
@@ -980,9 +979,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     @callback
     def _async_on_clock(self, _now: Any) -> None:
-        """Due time of the clock: poll (skipped by async_poll if one still runs)."""
-        if _now is not None:  # a due time of the clock (not the start)
-            self._next_poll_at = time.time() + self.scan_interval
+        """Due time of the clock (or its start): poll, skipped by async_poll if one still runs."""
+        self._next_poll_at = time.time() + self.scan_interval
         self._async_spawn(self._async_poll_and_publish(scheduled=True), "poll")
 
     def _async_spawn(self, coro: Any, what: str) -> asyncio.Task | None:

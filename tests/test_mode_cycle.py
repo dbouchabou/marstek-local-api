@@ -146,3 +146,21 @@ async def test_one_event_when_read_back_and_poll_read_the_change(hass, clock):
     assert "mode" in api.calls
     assert [e.data["to_mode"] for e in events] == ["Passive"]
     await c.async_stop()
+
+
+@pytest.mark.parametrize("now_argument", [True, False])
+async def test_read_back_after_several_due_times(hass, clock, now_argument):
+    """The next due time follows the clock at every due time, whatever it passes."""
+    clock.now_argument = now_argument
+    api, c = _battery(hass, 151)
+    make_system(hass, c)
+    c.async_start()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await clock.advance(240 + 30)  # two due times, then 30 s
+    assert c.seconds_to_next_poll() == 90
+    api.calls.clear()
+    api.values["mode"] = {"mode": "Passive"}
+    await c.async_set_mode(PASSIVE)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert "mode" in api.calls  # next poll in 90 s: read back now
+    await c.async_stop()

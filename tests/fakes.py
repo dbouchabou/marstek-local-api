@@ -5,6 +5,7 @@ import asyncio
 from typing import Any
 
 from homeassistant import config_entries
+from homeassistant.util import dt as dt_util
 
 from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api import const
@@ -178,6 +179,7 @@ class FakeClock:
     def __init__(self) -> None:
         self.now = 1_800_000_000.0
         self.timers: list[dict] = []
+        self.now_argument = True
 
     def time(self) -> float:
         return self.now
@@ -204,7 +206,8 @@ class FakeClock:
             timer = min(due, key=lambda t: t["next"])
             self.now = timer["next"]
             timer["next"] += timer["interval"]
-            timer["action"](None)
+            # Home Assistant passes the time; ``now_argument`` False passes None.
+            timer["action"](dt_util.utcnow() if self.now_argument else None)
             for _ in range(20):  # let the started polls run until they wait
                 await asyncio.sleep(0)
         self.now = target
