@@ -17,6 +17,7 @@ battery that is repeatedly timing out, instead of continuing to hammer it.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import random
@@ -57,6 +58,24 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _sender_address(host: str | None) -> str | None:
+    """Address the answers of ``host`` come from, None when unknown.
+
+    Datagram sources are dotted IPv4 strings: a configured IP is normalised
+    (spaces, IPv4-mapped IPv6), and a host name gives no filter rather than
+    dropping every answer of its battery.
+    """
+    if not host:
+        return None
+    try:
+        address = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return str(address)
 
 
 class MarstekUDPClient:
@@ -104,6 +123,7 @@ class MarstekUDPClient:
         """
         self.hass = hass
         self.host = host
+        self._sender = _sender_address(host)
         self.remote_port = remote_port
         self.transport: asyncio.DatagramTransport | None = None
         self.protocol: MarstekProtocol | None = None
@@ -294,7 +314,7 @@ class MarstekUDPClient:
         (another battery's broadcast answer, stray traffic). Discovery
         clients (host None) accept every sender.
         """
-        if self.host and addr[0] != self.host:
+        if self._sender and addr[0] != self._sender:
             _LOGGER.debug(
                 "Ignoring datagram from %s:%s (client for %s)", addr[0], addr[1], self.host,
             )
@@ -331,9 +351,6 @@ class MarstekUDPClient:
         battery at a time. Honors ``request_delay`` for inter-command
         pacing. Updates the circuit breaker counters.
         """
-        if not self._connected:
-            await self.connect()
-
         if params is None:
             params = {"id": 0}
 
@@ -341,6 +358,10 @@ class MarstekUDPClient:
         attempt_limit = max_attempts if max_attempts is not None else COMMAND_MAX_ATTEMPTS
 
         async with self._command_lock:
+            # Under the lock: after a lost socket, concurrent commands (poll,
+            # mode change, read-back) must not each open one.
+            if not self._connected:
+                await self.connect()
             # Pace requests by request_delay
             if self.request_delay > 0 and self._last_command_at > 0:
                 loop = asyncio.get_running_loop()

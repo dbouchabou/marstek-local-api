@@ -45,6 +45,7 @@ async def endpoints(monkeypatch):
     created = Endpoints()
 
     async def create_datagram_endpoint(factory, **_kwargs):
+        await asyncio.sleep(0)  # the real call yields to the loop too
         protocol = factory()
         transport = FakeTransport(protocol, created.answer_from)
         created.append(transport)
@@ -99,3 +100,34 @@ async def test_connection_lost_then_command_reconnects(endpoints, caplog):
     # A late notification from the old socket does not drop the new one.
     old_protocol.connection_lost(None)
     assert client._connected and client.transport is endpoints[1]
+
+
+@pytest.mark.parametrize("host", [" 192.0.2.10 ", "::ffff:192.0.2.10"])
+async def test_configured_ip_is_normalised(host):
+    client = MarstekUDPClient(None, host=host)
+    handler = Recorder()
+    client.register_handler(handler)
+    await client._handle_message(b'{"id": 1}', (HOST, 30000))
+    assert len(handler) == 1
+    await client._handle_message(b'{"id": 1}', ("192.0.2.11", 30000))
+    assert len(handler) == 1
+
+
+async def test_host_name_is_not_filtered():
+    """A battery configured by name answers from its IP: never drop it."""
+    client = MarstekUDPClient(None, host="venus-salon.local")
+    handler = Recorder()
+    client.register_handler(handler)
+    await client._handle_message(b'{"id": 1}', (HOST, 30000))
+    assert len(handler) == 1
+
+
+async def test_concurrent_commands_after_lost_socket_open_one(endpoints):
+    client = MarstekUDPClient(None, host=HOST, request_delay=0)
+    await client.send_command("ES.GetMode")
+    client.protocol.connection_lost(None)
+    results = await asyncio.gather(
+        client.send_command("ES.GetMode"), client.send_command("ES.GetStatus"),
+    )
+    assert results == [{"mode": "Auto"}, {"mode": "Auto"}]
+    assert len(endpoints) == 2  # one new socket, not one per command
