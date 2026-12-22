@@ -45,6 +45,22 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
 - `homeassistant.update_entity` sur une entité de batterie relève cette batterie (disjoncteur respecté,
   jamais deux relevés simultanés) et ne publie rien si un relevé est déjà en cours.
 
+### Modifié (fonction B — réémission rapide)
+- Dans une fenêtre d'attente, la même trame (même identifiant de message) est réémise toutes les 2 s
+  (`RESEND_INTERVAL`) tant qu'aucune réponse n'est arrivée ; la première réponse termine la commande,
+  les réponses en double (même tardives, pendant la commande suivante) sont ignorées et comptées.
+  Une trame perdue coûte 2 s au lieu d'environ 8 s.
+- Lectures : une fenêtre de 6 s (envois à 0, 2 et 4 s) au lieu de 2 essais de 6 s avec pause.
+  Premier relevé d'une batterie : une fenêtre de 5 s. Changement de mode : 2 fenêtres de 12 s (au lieu
+  de 3), avec réémission toutes les 2 s et pause entre les deux.
+- `request_delay` s'applique entre deux commandes différentes (pas entre réémissions) ; une batterie ne
+  reçoit jamais deux trames à moins de 2 s, y compris un changement de mode juste après une lecture.
+- Statistiques par commande : réémissions, réponses en double, latence depuis le premier envoi ;
+  `es_/bat_resend_total` et `es_/bat_duplicate_total` dans les diagnostics.
+- Effets : une batterie muette abandonne son relevé après 6 s (au lieu d'environ 14 s) ; un
+  `request_data_sync` visant une batterie muette dure d'autant moins ; un échec compte toujours une
+  fois par commande pour le disjoncteur.
+
 ## [Lot 1 — corrections sûres] — 22/12/2026
 
 Déployé le 22/12/2026 à 14 h 45 sur l'installation de référence (Home Assistant 2026.12.2,
