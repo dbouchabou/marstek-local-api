@@ -40,8 +40,10 @@ from .const import (
     MODE_AI,
     MODE_AUTO,
     MODE_COMMAND_WINDOW,
+    MODE_EVERY_CYCLE_MIN_FIRMWARE,
     MODE_MANUAL,
     MODE_PASSIVE,
+    MODE_READ_BACK_MIN_DELAY,
     STALENESS_MISSED_POLLS,
     STORAGE_SAVE_DELAY,
     STORAGE_VERSION,
@@ -487,6 +489,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._poll_lock = asyncio.Lock()
         self._last_scheduled_start: float | None = None
         self._unsub_clock: CALLBACK_TYPE | None = None
+        self._next_poll_at: float | None = None  # next due time of the clock
         self._tasks: set[asyncio.Task] = set()
         self._category_users: dict[str, int] = {}
 
@@ -541,11 +544,31 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """
         if self._full_poll or self._force_full_poll:
             return True
+        if category == "mode" and self.mode_every_cycle:
+            return True
         last = self.category_last_read.get(category)
         if last is None:
             return True
         nominal = TIER_MULTIPLIERS[CATEGORY_TIERS[category]] * self.scan_interval
         return now - last >= nominal - self.scan_interval / 2
+
+    @property
+    def mode_every_cycle(self) -> bool:
+        """ES.GetMode read at every poll: firmware known now (entry, then GetDevice).
+
+        The poll_mode option disables the mode read altogether.
+        """
+        try:
+            firmware = int(self.firmware_version)
+        except (TypeError, ValueError):
+            return False
+        return self.poll_mode and firmware >= MODE_EVERY_CYCLE_MIN_FIRMWARE
+
+    def seconds_to_next_poll(self) -> float | None:
+        """Seconds until the next due time of this battery's clock (None: no clock)."""
+        if self._next_poll_at is None:
+            return None
+        return self._next_poll_at - time.time()
 
     def force_full_poll(self) -> None:
         """Every category due: in the running poll and the next one (sync request)."""
@@ -857,6 +880,12 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 "%s: no read-back, mode %s already read", self.name, commanded_mode,
             )
             return
+        next_poll = self.seconds_to_next_poll()
+        if self.mode_every_cycle and next_poll is not None and next_poll < MODE_READ_BACK_MIN_DELAY:
+            _LOGGER.debug(
+                "%s: no read-back, the poll in %.0f s reads the mode", self.name, next_poll,
+            )
+            return
         self.hass.async_create_task(
             self.async_poll_mode(), f"{self.name} mode read-back"
         )
@@ -905,6 +934,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         The first poll runs in the background: setup never waits for a
         battery, and a silent battery keeps being polled (circuit breaker).
         """
+        self._next_poll_at = time.time() + self.scan_interval
         self._unsub_clock = async_track_time_interval(
             self.hass,
             self._async_on_clock,
@@ -917,6 +947,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     @callback
     def _async_on_clock(self, _now: Any) -> None:
         """Due time of the clock: poll, unless the previous poll still runs."""
+        if _now is not None:  # a due time of the clock (not the start)
+            self._next_poll_at = time.time() + self.scan_interval
         if self._poll_lock.locked():
             _LOGGER.debug("%s: previous poll still running, due time skipped", self.name)
             return
@@ -933,6 +965,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if self._unsub_clock is not None:
             self._unsub_clock()
             self._unsub_clock = None
+            self._next_poll_at = None
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)

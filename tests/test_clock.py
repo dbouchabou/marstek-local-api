@@ -49,7 +49,7 @@ async def test_silent_battery_abandoned_without_delaying_the_others(full_hass, c
         api.calls.clear()
     await clock.advance(120)
     assert silent.calls == ["es"]  # rest of its poll abandoned
-    assert FakeClient.instances[0].calls == ["es", "bat"]
+    assert FakeClient.instances[0].calls == ["es", "bat", "mode"]  # firmware 151
     assert _state(hass, "bc2a33000001_grid_power") == "50.0"
 
 

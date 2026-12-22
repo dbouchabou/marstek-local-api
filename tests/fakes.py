@@ -57,7 +57,8 @@ class FakeApi:
 
     def __init__(self, es=None, bat=None, device=None, mode=None, em=None):
         self.values: dict[str, Any] = {
-            "device": device or {"device": "VenusE 3.0", "ver": 151, "ble_mac": "aa"},
+            # Firmware 148 by default: mode read in the medium tier (lot 1).
+            "device": device or {"device": "VenusE 3.0", "ver": 148, "ble_mac": "aa"},
             "es": dict(es if es is not None else ES),
             "bat": dict(bat if bat is not None else BAT),
             "em": em or {"a_power": 100, "total_power": 100},
@@ -251,7 +252,7 @@ class FakeEntry:
         return None
 
 
-def make(hass, api, mac="aa", model="VenusE 3.0", entry=None, firmware=151):
+def make(hass, api, mac="aa", model="VenusE 3.0", entry=None, firmware=148):
     """Battery coordinator on a fake API (120 s cycle like in production)."""
     battery = co.BatteryConfig(
         key=mac, host=api.host, port=30000, model=model, firmware=firmware,
@@ -272,6 +273,15 @@ def make_system(hass, *batteries, entry_id="e1"):
         battery.set_publisher(system.async_publish)
         system.device_coordinators[battery.device_id] = battery
     return system
+
+
+def age(c, seconds, *categories):
+    """Pretend the given categories (default: all) were read seconds earlier."""
+    for stamps in (c.category_last_updated, c.category_last_read):
+        for category in categories or list(stamps):
+            if category in stamps:
+                stamps[category] -= seconds
+    c._last_update_start -= seconds
 
 
 async def run(c):

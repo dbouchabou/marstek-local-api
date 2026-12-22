@@ -113,6 +113,12 @@ EVENT_MODE_CHANGED: Final = f"{DOMAIN}_mode_changed"
 # A mode change seen within this many seconds of the matching accepted
 # command is attributed to Home Assistant.
 MODE_COMMAND_WINDOW: Final = 120
+# ES.GetMode is read at every poll from this firmware version on; below it
+# (V148, reported sensitive to this read) it stays in the medium tier.
+MODE_EVERY_CYCLE_MIN_FIRMWARE: Final = 150
+# With the mode read at every poll, a read-back after a command is only made
+# when the next poll of the battery is further away than this (seconds).
+MODE_READ_BACK_MIN_DELAY: Final = 20
 
 # Battery states
 BATTERY_STATE_IDLE: Final = "idle"

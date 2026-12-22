@@ -3,16 +3,7 @@ import asyncio
 
 from custom_components.marstek_local_api import binary_sensor as bs
 from custom_components.marstek_local_api import sensor as se
-from fakes import FakeApi, make, run
-
-
-def _age(c, seconds, *categories):
-    """Pretend the given categories (default: all) were read seconds earlier."""
-    for stamps in (c.category_last_updated, c.category_last_read):
-        for category in categories or list(stamps):
-            if category in stamps:
-                stamps[category] -= seconds
-    c._last_update_start -= seconds
+from fakes import FakeApi, age, make, run
 
 
 async def test_failed_category_is_read_again_next_cycle(hass):
@@ -23,12 +14,12 @@ async def test_failed_category_is_read_again_next_cycle(hass):
     assert api.calls == ["device", "es", "bat", "em", "mode"]
     api.calls.clear()
     api.values["em"] = {"a_power": 50}
-    _age(c, 120)
+    age(c, 120)
     await run(c)
     # em failed: read again; mode succeeded: not due before 9 minutes.
     assert api.calls == ["es", "bat", "em"]
     api.calls.clear()
-    _age(c, 120)
+    age(c, 120)
     await run(c)
     assert api.calls == ["es", "bat"]
 
@@ -38,7 +29,7 @@ async def test_device_due_after_slow_period(hass):
     c = make(hass, api)
     await run(c)
     api.calls.clear()
-    _age(c, 1140)  # 19 min: slow threshold is 20 min - 1 min
+    age(c, 1140)  # 19 min: slow threshold is 20 min - 1 min
     await run(c)
     assert api.calls == ["es", "bat", "em", "mode", "device"]
 
@@ -61,12 +52,12 @@ async def test_wifi_ble_only_read_when_used(hass):
     api = FakeApi()
     c = make(hass, api)
     await run(c)
-    _age(c, 1200)
+    age(c, 1200)
     api.calls.clear()
     await run(c)
     assert "wifi" not in api.calls and "ble" not in api.calls
     c.register_category_use("ble")
-    _age(c, 120)
+    age(c, 120)
     api.calls.clear()
     await run(c)
     assert api.calls == ["es", "bat", "ble"]  # read at once, not 20 min later
@@ -104,7 +95,7 @@ async def test_frequent_commands_do_not_postpone_mode_poll(hass):
     api.calls.clear()
     mode_polls = []
     for minute in range(1, 11):
-        _age(c, 60)
+        age(c, 60)
         await c.async_set_mode(PASSIVE)  # same mode: no read-back
         await hass.async_block_till_done()
         if minute % 2 == 0:  # one poll every 120 s
@@ -142,7 +133,7 @@ async def test_sync_requested_during_a_poll_applies_to_the_next(hass):
     api = FakeApi()
     c = make(hass, api)
     await run(c)
-    _age(c, 120)
+    age(c, 120)
     gate = api.gates["es"] = asyncio.Event()
     poll = asyncio.create_task(run(c))
     await asyncio.sleep(0)
@@ -150,7 +141,7 @@ async def test_sync_requested_during_a_poll_applies_to_the_next(hass):
     gate.set()
     await poll
     api.calls.clear()
-    _age(c, 120)
+    age(c, 120)
     await run(c)
     assert api.calls == ["es", "bat", "em", "mode", "device"]
 
@@ -161,7 +152,7 @@ async def test_sync_during_a_poll_completes_that_poll(hass):
     api = FakeApi()
     c = make(hass, api)
     await run(c)
-    _age(c, 120)
+    age(c, 120)
     api.calls.clear()
     gate = api.gates["es"] = asyncio.Event()
     poll = asyncio.create_task(c.async_poll())
@@ -172,7 +163,7 @@ async def test_sync_during_a_poll_completes_that_poll(hass):
     full = ["es", "bat", "em", "mode", "device"]
     assert api.calls == full  # em, mode, device read in the running poll
     api.calls.clear()
-    _age(c, 120)
+    age(c, 120)
     await run(c)
     assert api.calls == full
 
@@ -198,7 +189,7 @@ async def test_async_sync_during_a_poll(hass):
     api = FakeApi()
     c = make(hass, api)
     await run(c)
-    _age(c, 120)
+    age(c, 120)
     api.calls.clear()
     gate = api.gates["es"] = asyncio.Event()
     poll = asyncio.create_task(c.async_poll())
