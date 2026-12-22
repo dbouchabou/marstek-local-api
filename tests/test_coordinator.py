@@ -153,3 +153,19 @@ async def test_skip_reload_cleared_when_entry_unchanged(hass):
     # A real change keeps the flag for the update listener.
     c._update_device_version({"device": "VenusE 3.0", "ver": 152})
     assert hass.config_entries.updates and hass.data[DOMAIN]["e3"]["skip_reload"] is True
+
+
+async def test_publications_do_not_postpone_counter_save(hass, monkeypatch):
+    monkeypatch.setattr(co, "STAGGER_MIN_STEP", 0)
+    monkeypatch.setattr(co, "STAGGER_MAX_STEP", 0)
+    m = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": "a"}], 120, _Entry("e4", {}))
+    m.device_coordinators = {"a": make(hass, FakeApi(ES, BAT), "a")}
+    saves = []
+    monkeypatch.setattr(m._store, "async_delay_save", lambda fn, delay: saves.append(delay))
+    m.data = await m._async_update_data()
+    assert len(saves) == 1  # a poll cycle schedules the save
+    for _ in range(10):  # mode changes every minute
+        m.async_publish()
+    assert len(saves) == 1  # not rescheduled, so not postponed
+    m.data = await m._async_update_data()
+    assert len(saves) == 2

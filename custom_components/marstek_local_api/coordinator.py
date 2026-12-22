@@ -296,9 +296,14 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         }
 
     def async_publish(self) -> None:
-        """Publish the current device data without polling the batteries."""
+        """Publish the current device data without polling the batteries.
+
+        No counter save here: a publication (mode change) does not change
+        the counters, and Store.async_delay_save restarts its delay on each
+        call, so a command every minute would postpone the save until stop.
+        Counters are saved after each poll cycle (_async_update_data).
+        """
         self.async_set_updated_data(self._build_data())
-        self._schedule_save()
 
     def _schedule_save(self) -> None:
         """Persist counters (debounced) so totals survive restarts."""
