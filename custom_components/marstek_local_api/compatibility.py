@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Final
+from typing import Final
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -224,16 +224,3 @@ class CompatibilityMatrix:
         scaled = value / divisor
 
         return scaled
-
-    def get_info(self) -> dict[str, Any]:
-        """Get compatibility information for diagnostics.
-
-        Returns:
-            Dictionary with compatibility details
-        """
-        return {
-            "device_model": self.device_model,
-            "base_model": self.base_model,
-            "hardware_version": self.hardware_version,
-            "firmware_version": self.firmware_version,
-        }

@@ -429,7 +429,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_battery_power"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_power_in",
@@ -438,7 +437,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_power_in"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_power_out",
@@ -447,7 +445,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_power_out"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_rated_capacity",
@@ -455,7 +452,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_rated_capacity")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_remaining_capacity",
@@ -464,7 +460,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_remaining_capacity")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_available_capacity",
@@ -473,7 +468,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_available_capacity")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_average_soc",
@@ -482,13 +476,11 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("average_soc"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_combined_state",
         name="Combined state",
         value_fn=lambda data: data.get("aggregates", {}).get("combined_state"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_solar_power",
@@ -497,7 +489,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_solar_power"),
-        category="aggregates",
         capability="pv",
     ),
     MarstekSensorEntityDescription(
@@ -507,7 +498,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_pv_energy")),
-        category="aggregates",
         capability="pv",
     ),
     MarstekSensorEntityDescription(
@@ -517,7 +507,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_grid_power"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_grid_import",
@@ -526,7 +515,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_grid_import")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_grid_export",
@@ -535,7 +523,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_grid_export")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_load_energy",
@@ -544,7 +531,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_load_energy")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_offgrid_power",
@@ -553,7 +539,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_offgrid_power"),
-        category="aggregates",
     ),
 )
 

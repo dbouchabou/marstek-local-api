@@ -87,7 +87,7 @@ CATEGORY_TIERS: dict[str, str] = {
     "wifi": TIER_SLOW,
     "ble": TIER_SLOW,
 }
-STATIC_CATEGORIES = frozenset({"device", "wifi", "ble", "_diagnostic", "aggregates"})
+STATIC_CATEGORIES = frozenset({"device", "wifi", "ble", "_diagnostic"})
 
 
 def device_key(device: Mapping[str, Any]) -> str | None:
