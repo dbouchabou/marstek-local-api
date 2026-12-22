@@ -37,7 +37,7 @@ async def test_reachable_off_after_missed_polls_then_on_at_first_answer(full_has
     await clock.advance(120)  # 360 s without answer: off, without any answer
     state = _state(hass, *reachable)
     assert state.state == "off"
-    assert state.attributes["seconds_since_last_message"] == 360
+    assert "seconds_since_last_message" not in state.attributes
     assert state.attributes["circuit_breaker"] == "open"  # 3 polls without answer
     _silent(api, False)
     await clock.advance(120)
@@ -216,3 +216,28 @@ async def test_reachable_silent_at_start_off_once_late(full_hass, clock):
     assert states[-1] == "unknown"
     await clock.advance(120)  # 360 s: late, off
     assert states == ["unknown", "off"]
+
+
+async def test_reachable_writes_no_state_while_reachable(full_hass, clock):
+    """An hour of polls and of a Passive command every minute (S.I.M.B.A):
+    no state_changed on Reachable."""
+    from homeassistant.helpers import device_registry as dr
+
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    entity_id = _state(hass, "binary_sensor", "bc2a33000001_reachable").entity_id
+    device_id = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "bc2a33000001")}).id
+    changes = []
+    hass.bus.async_listen(
+        "state_changed",
+        lambda event: changes.append(1) if event.data["entity_id"] == entity_id else None,
+    )
+    for _ in range(60):
+        await clock.advance(37)
+        await hass.services.async_call(
+            DOMAIN, "set_passive_mode", {"device_id": device_id, "power": 500, "duration": 300},
+            blocking=True,
+        )
+        await clock.advance(23)
+    await hass.async_block_till_done()
+    assert changes == []

@@ -109,7 +109,9 @@ aujourd'hui 6 s + pause + 2ᵉ envoi (≈ 8 s), et jusqu'à ~40 s pour un change
 - Batterie « joignable » : dernière réponse réussie de cette batterie il y a moins de
   `STALENESS_MISSED_POLLS + 0,5` périodes de relevé (sa cadence mesurée). Nouveau capteur binaire de
   connectivité par batterie (catégorie diagnostic, `unique_id` `{mac}_reachable`, nom « Reachable »),
-  attributs : secondes depuis la dernière réponse, état du disjoncteur.
+  attribut : état du disjoncteur (les secondes depuis la dernière réponse sont le capteur « Last message
+  received » : en attribut, elles écriraient un état à chaque publication). Valeur inconnue au démarrage
+  tant que la batterie n'a pas répondu ni dépassé le seuil.
 - Toutes les entités de batterie (capteurs, capteurs binaires, boutons) passent indisponibles quand la
   batterie n'est pas joignable (au lieu de garder indéfiniment la dernière valeur) ; les capteurs binaires
   appliquent aussi la fraîcheur de leur catégorie (valeur inconnue si périmée), comme les capteurs.

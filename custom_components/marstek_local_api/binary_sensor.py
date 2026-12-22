@@ -64,10 +64,10 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
         entity_category=EntityCategory.DIAGNOSTIC,
         coordinator_fn=lambda coordinator: coordinator.reachable_state,
-        attributes_fn=lambda coordinator: {
-            "seconds_since_last_message": coordinator.seconds_since_last_message(),
-            "circuit_breaker": coordinator.api.breaker_state,
-        },
+        # Only the breaker state (changes rarely): the seconds since the last
+        # answer are the "Last message received" sensor, and as an attribute
+        # they would write a state at every publication.
+        attributes_fn=lambda coordinator: {"circuit_breaker": coordinator.api.breaker_state},
         always_available=True,
     ),
 )
