@@ -29,6 +29,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DATA_COORDINATOR, DOMAIN
 from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
+from .entity import CategoryUseMixin
 from .device_capabilities import device_supports
 from .sanitize import battery_state
 
@@ -645,7 +646,7 @@ def _device_descriptions(device_model: str) -> list[MarstekSensorEntityDescripti
     ]
 
 
-class MarstekSensor(CoordinatorEntity, SensorEntity):
+class MarstekSensor(CategoryUseMixin, CoordinatorEntity, SensorEntity):
     """Representation of a Marstek sensor."""
 
     entity_description: MarstekSensorEntityDescription
@@ -659,6 +660,7 @@ class MarstekSensor(CoordinatorEntity, SensorEntity):
         """Initialize the sensor."""
         super().__init__(coordinator)
         self.entity_description = entity_description
+        self._category_coordinator = coordinator
         self._attr_has_entity_name = True
         device_mac = entry.data.get("ble_mac") or entry.data.get("wifi_mac")
         self._attr_unique_id = f"{device_mac}_{entity_description.key}"
@@ -684,7 +686,7 @@ class MarstekSensor(CoordinatorEntity, SensorEntity):
         return self.coordinator.data is not None and len(self.coordinator.data) > 0
 
 
-class MarstekMultiDeviceSensor(CoordinatorEntity, SensorEntity):
+class MarstekMultiDeviceSensor(CategoryUseMixin, CoordinatorEntity, SensorEntity):
     """Representation of a Marstek sensor in multi-device mode."""
 
     entity_description: MarstekSensorEntityDescription
@@ -701,6 +703,7 @@ class MarstekMultiDeviceSensor(CoordinatorEntity, SensorEntity):
         super().__init__(coordinator)
         self.entity_description = entity_description
         self.device_coordinator = device_coordinator
+        self._category_coordinator = device_coordinator
         self.device_mac = device_mac
         self._attr_has_entity_name = True
         self._attr_unique_id = f"{device_mac}_{entity_description.key}"

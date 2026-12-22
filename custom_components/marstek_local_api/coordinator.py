@@ -72,6 +72,9 @@ CATEGORY_TIERS: dict[str, str] = {
     "em": TIER_MEDIUM,
     "pv": TIER_MEDIUM,
     "mode": TIER_MEDIUM,
+    "device": TIER_SLOW,
+    "wifi": TIER_SLOW,
+    "ble": TIER_SLOW,
 }
 STATIC_CATEGORIES = frozenset({"device", "wifi", "ble", "_diagnostic", "aggregates"})
 
@@ -394,8 +397,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._identity_reported: str | None = None
         self.sanitizer = PayloadSanitizer(f"Marstek {device_name} {device_mac or ''}".strip())
         self._publisher: Callable[[], None] | None = None
-        self.tier_last_polled: dict[str, float] = {}
         self.category_last_updated: dict[str, float] = {}
+        self._force_full_poll = False
+        self._category_users: dict[str, int] = {}
 
         options = config_entry.options if config_entry is not None else {}
         self.poll_mode = options.get("poll_mode", DEFAULT_POLL_MODE)
@@ -431,16 +435,41 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         cycle = max(self._interval, self._actual_interval or 0.0)
         return TIER_MULTIPLIERS[tier] * cycle
 
-    def _tier_due(self, tier: str, now: float) -> bool:
-        last = self.tier_last_polled.get(tier)
+    def _category_due(self, category: str, now: float) -> bool:
+        """True when the last successful read of a category is too old.
+
+        A failed read leaves the category due, so it is retried at the
+        next cycle instead of one full tier period later.
+        """
+        if self._force_full_poll:
+            return True
+        last = self.category_last_updated.get(category)
         if last is None:
             return True
-        nominal = TIER_MULTIPLIERS[tier] * self._interval
+        nominal = TIER_MULTIPLIERS[CATEGORY_TIERS[category]] * self._interval
         return now - last >= nominal - self._interval / 2
 
     def force_full_poll(self) -> None:
-        """Make every tier due at the next refresh (explicit sync request)."""
-        self.tier_last_polled.clear()
+        """Make every category due at the next refresh (explicit sync request)."""
+        self._force_full_poll = True
+
+    # ---- category users --------------------------------------------------
+
+    def register_category_use(self, category: str) -> None:
+        """An entity added to Home Assistant reads this category."""
+        self._category_users[category] = self._category_users.get(category, 0) + 1
+
+    def unregister_category_use(self, category: str) -> None:
+        """An entity reading this category was removed."""
+        count = self._category_users.get(category, 0) - 1
+        if count > 0:
+            self._category_users[category] = count
+        else:
+            self._category_users.pop(category, None)
+
+    def is_category_used(self, category: str) -> bool:
+        """True while at least one entity reads this category."""
+        return self._category_users.get(category, 0) > 0
 
     def is_category_fresh(self, category: str) -> bool:
         """True while a category missed fewer than STALENESS_MISSED_POLLS polls."""
@@ -615,6 +644,18 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._store_category(category, self._process(category, result))
         return True
 
+    async def _fetch_device_info(self, kwargs: dict[str, Any], log_level: int) -> bool:
+        """Read Marstek.GetDevice (identity and version checks). True on success."""
+        try:
+            device_info = await self.api.get_device_info(**kwargs)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.log(log_level, "%s: failed to get device info: %s", self.name, err)
+            return False
+        if not device_info:
+            return False
+        self._store_device_info(device_info)
+        return True
+
     async def async_poll_mode(self) -> None:
         """Read the operating mode now (after a mode change) and publish it."""
         if await self._fetch("mode", self.api.get_es_mode, {}):
@@ -687,54 +728,37 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 return {}
 
             if is_first_update:
-                try:
-                    device_info = await self.api.get_device_info(**kwargs())
-                    if device_info:
-                        self._store_device_info(device_info)
-                        successes += 1
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("Failed to get device info on first update: %s", err)
+                successes += await self._fetch_device_info(kwargs(), logging.WARNING)
 
-            due = {tier: self._tier_due(tier, now) for tier in TIER_MULTIPLIERS}
-            if is_first_update:
-                due[TIER_SLOW] = False  # device info just fetched above
-
-            # Fast tier: energy system and battery.
+            # Fast tier, every cycle: energy system and battery.
             successes += await self._fetch("es", self.api.get_es_status, kwargs())
             successes += await self._fetch("battery", self.api.get_battery_status, kwargs())
-            self.tier_last_polled[TIER_FAST] = now
 
-            if due[TIER_MEDIUM] and (successes or not is_first_update):
-                # EM.GetStatus can be disabled when CT data comes from
-                # elsewhere (poll_em option).
-                if self.poll_em:
-                    successes += await self._fetch("em", self.api.get_em_status, kwargs())
-                # PV.GetStatus only exists on models with a PV input.
-                if device_supports(self.device_model, "pv"):
-                    successes += await self._fetch("pv", self.api.get_pv_status, kwargs())
-                # ES.GetMode polling may be disabled (resets reported on
-                # Venus V148, jaapp/ha-marstek-local-api#111).
-                if self.poll_mode:
-                    successes += await self._fetch("mode", self.api.get_es_mode, kwargs())
-                self.tier_last_polled[TIER_MEDIUM] = now
+            # Medium tier, each category when due.
+            if successes or not is_first_update:
+                for category, request, enabled in (
+                    # EM.GetStatus can be disabled when CT data comes from
+                    # elsewhere (poll_em option).
+                    ("em", self.api.get_em_status, self.poll_em),
+                    # PV.GetStatus only exists on models with a PV input.
+                    ("pv", self.api.get_pv_status, device_supports(self.device_model, "pv")),
+                    # ES.GetMode polling may be disabled (resets reported on
+                    # Venus V148, jaapp/ha-marstek-local-api#111).
+                    ("mode", self.api.get_es_mode, self.poll_mode),
+                ):
+                    if enabled and self._category_due(category, now):
+                        successes += await self._fetch(category, request, kwargs())
 
-            if due[TIER_SLOW] and successes:
-                try:
-                    device_info = await self.api.get_device_info(**kwargs())
-                    if device_info:
-                        self._store_device_info(device_info)
-                        successes += 1
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("Failed to get device info: %s", err)
+            # Slow tier, each category when due; wifi/ble only when used.
+            if successes:
+                if not is_first_update and self._category_due("device", now):
+                    successes += await self._fetch_device_info(kwargs(), logging.DEBUG)
                 for category, request in (
                     ("wifi", self.api.get_wifi_status),
                     ("ble", self.api.get_ble_status),
                 ):
-                    successes += await self._fetch(category, request, kwargs())
-                self.tier_last_polled[TIER_SLOW] = now
-            elif is_first_update:
-                # Wifi/BLE are first read one slow period after startup.
-                self.tier_last_polled[TIER_SLOW] = now
+                    if self.is_category_used(category) and self._category_due(category, now):
+                        successes += await self._fetch(category, request, kwargs())
 
             self.update_count += 1
             if successes:
@@ -766,6 +790,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 raise UpdateFailed(f"Unexpected error: {err}") from err
             _LOGGER.error("Unexpected error during update, keeping old values: %s", err, exc_info=True)
             return self.data if self.data else {}
+        finally:
+            self._force_full_poll = False
 
 
 def _command_diagnostics(prefix: str, stats: dict[str, Any] | None) -> dict[str, Any]:

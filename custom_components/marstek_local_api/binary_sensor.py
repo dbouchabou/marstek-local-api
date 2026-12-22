@@ -23,6 +23,7 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
+from .entity import CategoryUseMixin
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ class MarstekBinarySensorEntityDescription(BinarySensorEntityDescription):
 
     value_fn: Callable[[dict], bool] | None = None
     available_fn: Callable[[dict], bool] | None = None
+    category: str | None = None
 
 
 BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
@@ -42,11 +44,13 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         name="Charging enabled",
         device_class=BinarySensorDeviceClass.BATTERY_CHARGING,
         value_fn=lambda data: data.get("battery", {}).get("charg_flag", False),
+        category="battery",
     ),
     MarstekBinarySensorEntityDescription(
         key="discharging_enabled",
         name="Discharging enabled",
         value_fn=lambda data: data.get("battery", {}).get("dischrg_flag", False),
+        category="battery",
     ),
     # Bluetooth connection
     MarstekBinarySensorEntityDescription(
@@ -54,6 +58,7 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         name="Bluetooth connected",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
         value_fn=lambda data: data.get("ble", {}).get("state") == BLE_STATE_CONNECT,
+        category="ble",
     ),
     # CT connection
     MarstekBinarySensorEntityDescription(
@@ -61,6 +66,7 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         name="CT connected",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
         value_fn=lambda data: data.get("em", {}).get("ct_state") == CT_STATE_CONNECTED,
+        category="em",
     ),
 )
 
@@ -106,7 +112,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class MarstekBinarySensor(CoordinatorEntity, BinarySensorEntity):
+class MarstekBinarySensor(CategoryUseMixin, CoordinatorEntity, BinarySensorEntity):
     """Representation of a Marstek binary sensor."""
 
     entity_description: MarstekBinarySensorEntityDescription
@@ -120,6 +126,7 @@ class MarstekBinarySensor(CoordinatorEntity, BinarySensorEntity):
         """Initialize the binary sensor."""
         super().__init__(coordinator)
         self.entity_description = entity_description
+        self._category_coordinator = coordinator
         self._attr_has_entity_name = True
         device_mac = entry.data.get("ble_mac") or entry.data.get("wifi_mac")
         self._attr_unique_id = f"{device_mac}_{entity_description.key}"
@@ -147,7 +154,7 @@ class MarstekBinarySensor(CoordinatorEntity, BinarySensorEntity):
         return self.coordinator.data is not None and len(self.coordinator.data) > 0
 
 
-class MarstekMultiDeviceBinarySensor(CoordinatorEntity, BinarySensorEntity):
+class MarstekMultiDeviceBinarySensor(CategoryUseMixin, CoordinatorEntity, BinarySensorEntity):
     """Representation of a Marstek binary sensor in multi-device mode."""
 
     entity_description: MarstekBinarySensorEntityDescription
@@ -164,6 +171,7 @@ class MarstekMultiDeviceBinarySensor(CoordinatorEntity, BinarySensorEntity):
         super().__init__(coordinator)
         self.entity_description = entity_description
         self.device_coordinator = device_coordinator
+        self._category_coordinator = device_coordinator
         self.device_mac = device_mac
         self._attr_has_entity_name = True
         self._attr_unique_id = f"{device_mac}_{entity_description.key}"
