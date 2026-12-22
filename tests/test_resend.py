@@ -296,3 +296,58 @@ async def test_late_answer_to_a_read_only_counted(battery, caplog):
     await client._handle_message(late, (HOST, 30000))
     assert client.get_command_stats("ES.GetStatus")["late_responses"] == 1
     assert told == [] and "Late answer" not in caplog.text
+
+
+async def test_json_rpc_error_not_resent(battery):
+    client, transports = battery(
+        lambda f, m, t: [{"id": m["id"], "error": {"code": -32602, "message": "bad params"}}]
+    )
+    with pytest.raises(MarstekAPIError, match="-32602"):
+        await client.send_command("ES.GetStatus")
+    assert transports[0].times() == [0]
+    stats = client.get_command_stats("ES.GetStatus")
+    assert stats["total_failures"] == 1 and stats["total_resends"] == 0
+
+
+async def test_cancelled_during_a_window(battery):
+    """Caller cancelled mid-window (entry unload): no more frame, lock free, no failure."""
+    client, transports = battery(never)
+    command = asyncio.create_task(client.send_command("ES.GetStatus"))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    command.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await command
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert len(transports[0].sent) == 1
+    assert not client._command_lock.locked() and client.consecutive_failures == 0
+
+
+async def test_resends_on_the_real_event_loop(monkeypatch):
+    """The real _now/_sleep/_wait, with a short resend interval."""
+    monkeypatch.setattr(api, "RESEND_INTERVAL", 0.05)
+    loop = asyncio.get_running_loop()
+    sent = []
+
+    class Transport:
+        def sendto(self, data, addr):
+            sent.append(loop.time())
+
+        def get_extra_info(self, _name):
+            return None
+
+        def close(self):
+            pass
+
+    async def create_datagram_endpoint(factory, **_kwargs):
+        return Transport(), factory()
+
+    monkeypatch.setattr(loop, "create_datagram_endpoint", create_datagram_endpoint)
+    client = MarstekUDPClient(None, host=HOST, request_delay=0)
+    assert await client.send_command("ES.GetStatus", timeout=0.15) is None
+    assert len(sent) == 3
+    assert all(b - a >= 0.045 for a, b in zip(sent, sent[1:]))
+    # The next command keeps the minimum gap after the last frame.
+    await client.send_command("ES.GetStatus", timeout=0.01)
+    assert len(sent) == 4 and sent[3] - sent[2] >= 0.045

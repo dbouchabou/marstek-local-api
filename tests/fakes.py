@@ -217,6 +217,8 @@ class VirtualTime:
 
     A wait ends at once when the awaited answer arrives within a few loop
     turns (answers are delivered with call_soon), else it lasts its timeout.
+    Only valid for serialized waits (one client, one command at a time):
+    concurrent waits would each advance the same clock.
     """
 
     START = 1000.0  # not 0: a time 0 must not look like "never"

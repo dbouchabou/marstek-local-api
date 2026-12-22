@@ -483,7 +483,7 @@ class MarstekUDPClient:
         params: dict | None = None,
         timeout: float | None = None,
         max_attempts: int | None = None,
-        resend_interval: float = RESEND_INTERVAL,
+        resend_interval: float | None = None,
     ) -> dict | None:
         """Send a JSON-RPC command and wait for the matching response.
 
@@ -530,7 +530,7 @@ class MarstekUDPClient:
         params: dict,
         window: float,
         attempt_limit: int,
-        resend_interval: float = RESEND_INTERVAL,
+        resend_interval: float | None = None,
     ) -> dict | None:
         """Windows of resends of one frame. Must be called with the lock held.
 
@@ -581,7 +581,7 @@ class MarstekUDPClient:
                         frames += 1
                         window_frames += 1
                         remaining = deadline - _now()
-                        if await _wait(response_event, min(resend_interval, remaining)):
+                        if await _wait(response_event, min(resend_interval or RESEND_INTERVAL, remaining)):
                             break
                         if _now() >= deadline:
                             raise TimeoutError
