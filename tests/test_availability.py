@@ -1,0 +1,136 @@
+"""Lot 2, function D: availability of the battery and system entities."""
+from homeassistant.helpers import entity_registry as er
+
+from custom_components.marstek_local_api.const import DOMAIN
+import fakes
+from fakes import FakeClient, setup_entry
+
+ONE = {"devices": [
+    {"host": "192.0.2.1", "port": 30000, "ble_mac": "bc2a33000001",
+     "device": "VenusE 3.0", "firmware": 151},
+]}
+THREE = {"devices": [
+    {"host": f"192.0.2.{i}", "port": 30000, "ble_mac": f"bc2a3300000{i}",
+     "device": "VenusE 3.0", "firmware": 151}
+    for i in (1, 2, 3)
+]}
+
+
+def _state(hass, platform, unique_id):
+    entity_id = er.async_get(hass).async_get_entity_id(platform, DOMAIN, unique_id)
+    return hass.states.get(entity_id)
+
+
+def _silent(api, silent=True):
+    """The battery stops (or resumes) answering anything."""
+    for name in ("device", "es", "bat", "em", "mode"):
+        if silent:
+            api.values[f"_{name}"] = api.values[name]
+            api.values[name] = None
+        else:
+            api.values[name] = api.values.pop(f"_{name}")
+
+
+async def test_reachable_off_after_missed_polls_then_on_at_first_answer(full_hass, clock):
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    api = FakeClient.instances[0]
+    reachable = ("binary_sensor", "bc2a33000001_reachable")
+    assert _state(hass, *reachable).state == "on"
+    _silent(api)
+    await clock.advance(240)  # 2 polls missed: 240 s < 2.5 x 120 s
+    assert _state(hass, *reachable).state == "on"
+    await clock.advance(120)  # 360 s without answer: off, without any answer
+    state = _state(hass, *reachable)
+    assert state.state == "off"
+    assert state.attributes["seconds_since_last_message"] == 360
+    assert state.attributes["circuit_breaker"] == "closed"
+    _silent(api, False)
+    await clock.advance(120)
+    assert _state(hass, *reachable).state == "on"
+
+
+async def test_battery_entities_unavailable_except_counters_and_diagnostics(full_hass, clock):
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    _silent(FakeClient.instances[0])
+    await clock.advance(360)
+    for platform, key in (
+        ("sensor", "battery_soc"),
+        ("sensor", "operating_mode"),
+        ("binary_sensor", "charging_enabled"),
+        ("button", "auto_mode_button"),
+    ):
+        assert _state(hass, platform, f"bc2a33000001_{key}").state == "unavailable", key
+    # Energy counter: last valid value kept (no gap in the statistics).
+    assert _state(hass, "sensor", "bc2a33000001_total_grid_import").state == "2.0"
+    assert _state(hass, "sensor", "bc2a33000001_last_message_received").state == "360"
+    assert _state(hass, "binary_sensor", "bc2a33000001_reachable").state == "off"
+
+
+async def test_binary_sensor_unknown_when_its_category_is_stale(full_hass, clock):
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    api = FakeClient.instances[0]
+    ct = ("binary_sensor", "bc2a33000001_ct_connected")
+    api.values["em"] = {"ct_state": 1}
+    await hass.services.async_call(DOMAIN, "request_data_sync", {}, blocking=True)
+    assert _state(hass, *ct).state == "on"
+    api.values["em"] = None  # EM.GetStatus no longer answered, the rest is
+    await clock.advance(1560)  # 2.5 medium periods (1500 s) after the last read
+    assert _state(hass, *ct).state == "unknown"
+    assert _state(hass, "binary_sensor", "bc2a33000001_charging_enabled").state == "on"
+
+
+async def test_unavailable_buttons_do_not_block_services(full_hass, clock):
+    from homeassistant.helpers import device_registry as dr
+
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    api = FakeClient.instances[0]
+    _silent(api)
+    await clock.advance(360)
+    assert _state(hass, "button", "bc2a33000001_auto_mode_button").state == "unavailable"
+    device_id = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "bc2a33000001")}).id
+    await hass.services.async_call(
+        DOMAIN, "set_passive_mode", {"device_id": device_id, "power": 500, "duration": 60},
+        blocking=True,
+    )
+    assert api.set_calls == [{"mode": "Passive", "passive_cfg": {"power": 500, "cd_time": 60}}]
+
+
+async def test_system_available_while_one_battery_is_reachable(full_hass, clock):
+    hass = full_hass
+    await setup_entry(hass, THREE)
+    soc = ("sensor", "bc2a33000001_bc2a33000002_bc2a33000003_system_average_soc")
+    for api in FakeClient.instances:
+        _silent(api)
+    await clock.advance(360)
+    assert _state(hass, *soc).state == "unavailable"
+    _silent(FakeClient.instances[1], False)
+    await clock.advance(120)
+    assert _state(hass, *soc).state == "26.0"  # only the fresh battery counted
+
+
+async def test_energy_never_goes_back_across_unreachability_and_restart(full_hass, clock, monkeypatch):
+    hass = full_hass
+    entry = await setup_entry(hass, ONE)
+    total = ("sensor", "bc2a33000001_total_grid_import")
+    seen = [_state(hass, *total).state]
+    api = FakeClient.instances[0]
+    _silent(api)
+    for _ in range(4):
+        await clock.advance(120)
+        seen.append(_state(hass, *total).state)
+    # Restart while the battery is still silent: no stale value published.
+    monkeypatch.setattr(fakes, "ES", {**fakes.ES, "total_grid_input_energy": 2500})
+    FakeClient.gates_at_start = {"192.0.2.1": "device"}
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await clock.advance(0)
+    seen.append(_state(hass, *total).state)
+    assert seen[-1] == "unavailable"
+    FakeClient.instances[-1].gates["device"].set()
+    await hass.async_block_till_done(wait_background_tasks=True)
+    seen.append(_state(hass, *total).state)
+    numbers = [float(s) for s in seen if s not in ("unknown", "unavailable")]
+    assert numbers == sorted(numbers) and numbers[-1] == 2.5
