@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from custom_components.marstek_local_api import api
 from custom_components.marstek_local_api.api import MarstekAPIError, MarstekUDPClient
 from custom_components.marstek_local_api.const import FIRST_POLL_TIMEOUT
 from custom_components.marstek_local_api.coordinator import _command_diagnostics
@@ -240,3 +241,29 @@ async def test_discovery_uses_the_client_clock(battery, vtime):
     await client.connect()
     assert await client.discover_devices(timeout=4) == []
     assert vtime.elapsed() == 6  # broadcasts at 0 and 2 s, then 2 s for late answers
+
+
+def _trip(client, probing=False):
+    """Breaker open (or half-open: probe interval elapsed)."""
+    client._consecutive_failures = client.failures_before_unavailable
+    client._tripped_at = api._now() - (client._probe_interval if probing else 0)
+
+
+@pytest.mark.parametrize("probing", [False, True])
+async def test_mode_change_to_a_silent_battery_one_slow_window(battery, vtime, probing):
+    client, transports = battery(never)
+    await client.connect()
+    _trip(client, probing)
+    assert client.is_available is probing
+    with pytest.raises(MarstekAPIError, match="No answer"):
+        await client.set_es_mode({"mode": "Passive"})
+    assert transports[0].times() == [0, 4, 8] and vtime.elapsed() == 12
+
+
+async def test_answer_in_degraded_window_closes_the_breaker(battery):
+    client, transports = battery(lambda f, m, t: [ok(m, {"set_result": True})] if f == 3 else [])
+    await client.connect()
+    _trip(client)
+    assert await client.set_es_mode({"mode": "Auto"}) is True
+    assert transports[0].times() == [0, 4, 8]
+    assert client.consecutive_failures == 0 and not client.breaker_tripped

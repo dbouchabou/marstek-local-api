@@ -85,6 +85,9 @@ aujourd'hui 6 s + pause + 2ᵉ envoi (≈ 8 s), et jusqu'à ~40 s pour un change
   les réponses en double sont ignorées.
 - Lectures : une seule fenêtre de 6 s (envois à 0, 2, 4 s). Changement de mode : fenêtres de 12 s,
   2 essais (envois toutes les 2 s dans chaque fenêtre, pause de backoff entre les deux fenêtres).
+  Quand le disjoncteur de la batterie est ouvert ou semi-ouvert, un changement de mode se fait en une
+  seule fenêtre de 12 s avec un envoi toutes les 4 s (`RESEND_INTERVAL_DEGRADED`), erreur « pas de
+  réponse » si rien ne répond (décision du 22/12, relecture de B).
 - `request_delay` s'applique entre deux commandes différentes, pas entre les réémissions d'une même
   commande. Une batterie ne reçoit jamais plus d'une trame toutes les 2 s.
 - Statistiques : compter les réémissions et la latence depuis le premier envoi ; diagnostic.

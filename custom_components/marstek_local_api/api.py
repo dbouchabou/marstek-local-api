@@ -58,6 +58,7 @@ from .const import (
     METHOD_PV_STATUS,
     METHOD_WIFI_STATUS,
     RESEND_INTERVAL,
+    RESEND_INTERVAL_DEGRADED,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -244,6 +245,11 @@ class MarstekUDPClient:
             # conservative and report unavailable.
             return False
         return elapsed >= self._probe_interval
+
+    @property
+    def breaker_tripped(self) -> bool:
+        """True while the breaker is open or half-open (battery not answering)."""
+        return 0 < self.failures_before_unavailable <= self._consecutive_failures
 
     @property
     def consecutive_failures(self) -> int:
@@ -456,6 +462,7 @@ class MarstekUDPClient:
         params: dict | None = None,
         timeout: float | None = None,
         max_attempts: int | None = None,
+        resend_interval: float = RESEND_INTERVAL,
     ) -> dict | None:
         """Send a JSON-RPC command and wait for the matching response.
 
@@ -482,7 +489,7 @@ class MarstekUDPClient:
 
             try:
                 result = await self._send_command_locked(
-                    method, params, window, attempt_limit,
+                    method, params, window, attempt_limit, resend_interval,
                 )
                 if result is not None:
                     self._on_command_success()
@@ -502,6 +509,7 @@ class MarstekUDPClient:
         params: dict,
         window: float,
         attempt_limit: int,
+        resend_interval: float = RESEND_INTERVAL,
     ) -> dict | None:
         """Windows of resends of one frame. Must be called with the lock held.
 
@@ -552,7 +560,7 @@ class MarstekUDPClient:
                         frames += 1
                         window_frames += 1
                         remaining = deadline - _now()
-                        if await _wait(response_event, min(RESEND_INTERVAL, remaining)):
+                        if await _wait(response_event, min(resend_interval, remaining)):
                             break
                         if _now() >= deadline:
                             raise TimeoutError
@@ -840,15 +848,22 @@ class MarstekUDPClient:
         Raises MarstekAPIError when the battery does not answer at all, so
         callers no longer report a lost datagram as a refusal.
         """
+        # A battery that stopped answering (breaker open or probing) gets one
+        # window with fewer frames; an answer closes the breaker as usual.
+        windows, resend_interval = (
+            (1, RESEND_INTERVAL_DEGRADED) if self.breaker_tripped
+            else (WRITE_COMMAND_MAX_ATTEMPTS, RESEND_INTERVAL)
+        )
         result = await self.send_command(
             METHOD_ES_SET_MODE, {"id": 0, "config": config},
             timeout=WRITE_COMMAND_TIMEOUT,
-            max_attempts=WRITE_COMMAND_MAX_ATTEMPTS,
+            max_attempts=windows,
+            resend_interval=resend_interval,
         )
         if result is None:
             raise MarstekAPIError(
                 f"No answer from {self.host} to {METHOD_ES_SET_MODE} "
-                f"after {WRITE_COMMAND_MAX_ATTEMPTS} windows of {WRITE_COMMAND_TIMEOUT} s"
+                f"after {windows} window(s) of {WRITE_COMMAND_TIMEOUT} s"
             )
         return bool(result.get("set_result"))
 

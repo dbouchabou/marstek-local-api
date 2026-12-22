@@ -71,6 +71,10 @@ COMMAND_MAX_ATTEMPTS: Final = 1  # Windows of a read
 FIRST_POLL_TIMEOUT: Final = 5  # Window of a read until the battery answers once
 WRITE_COMMAND_TIMEOUT: Final = 12  # Window of ES.SetMode (frames every 2 s)
 WRITE_COMMAND_MAX_ATTEMPTS: Final = 2  # Windows of ES.SetMode
+# Circuit breaker open or probing (battery not answering): a mode change is
+# one 12 s window with a frame every 4 s, so a controller commanding every
+# minute does not send bursts to a battery that does not answer.
+RESEND_INTERVAL_DEGRADED: Final = 4
 COMMAND_BACKOFF_BASE: Final = 1.5  # Base delay for command retry backoff
 COMMAND_BACKOFF_FACTOR: Final = 2.0  # Multiplier for successive backoff delays
 COMMAND_BACKOFF_MAX: Final = 12.0  # Upper bound on backoff delay
