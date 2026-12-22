@@ -26,10 +26,12 @@ from .const import (
     DEFAULT_REQUEST_DELAY,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    EVENT_MODE_CHANGED,
     METHOD_BATTERY_STATUS,
     METHOD_ES_STATUS,
     MODE_AI,
     MODE_AUTO,
+    MODE_COMMAND_WINDOW,
     MODE_MANUAL,
     MODE_PASSIVE,
     STALENESS_MISSED_POLLS,
@@ -397,6 +399,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._identity_reported: str | None = None
         self.sanitizer = PayloadSanitizer(f"Marstek {device_name} {device_mac or ''}".strip())
         self._publisher: Callable[[], None] | None = None
+        self._last_command: dict[str, Any] | None = None
+        self._last_read_mode: str | None = None
         self.category_last_updated: dict[str, float] = {}
         self._force_full_poll = False
         self._category_users: dict[str, int] = {}
@@ -489,6 +493,15 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     # ---- device identity -------------------------------------------------
 
+    @property
+    def device_id(self) -> str | None:
+        """MAC identifying this battery (multi-device key or single entry)."""
+        if self._device_mac:
+            return self._device_mac
+        if self._config_entry:
+            return self._config_entry.data.get("ble_mac") or self._config_entry.data.get("wifi_mac")
+        return None
+
     def _check_identity(self, device_info: dict) -> None:
         """Raise a repair issue if the battery at this IP is another one."""
         if not self._device_mac or not self._config_entry:
@@ -545,9 +558,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             firmware_version=self.firmware_version,
         )
 
-        device_id = self._device_mac or (
-            self._config_entry and (self._config_entry.data.get("ble_mac") or self._config_entry.data.get("wifi_mac"))
-        )
+        device_id = self.device_id
         if device_id:
             registry = dr.async_get(self.hass)
             device = registry.async_get_device(identifiers={(DOMAIN, device_id)})
@@ -641,8 +652,72 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return False
         if not result:
             return False
-        self._store_category(category, self._process(category, result))
+        payload = self._process(category, result)
+        if category == "mode":
+            self._check_mode_change(payload.get("mode"))
+        self._store_category(category, payload)
         return True
+
+    # ---- mode change tracking --------------------------------------------
+
+    def _remember_command(self, config: dict[str, Any]) -> None:
+        """Keep the last accepted mode command (see _check_mode_change)."""
+        passive = config.get("passive_cfg") or {}
+        self._last_command = {
+            "mode": config.get("mode"),
+            "monotonic": time.monotonic(),
+            "timestamp": time.time(),
+            "power": passive.get("power"),
+            "cd_time": passive.get("cd_time"),
+        }
+
+    def _check_mode_change(self, mode: str | None) -> None:
+        """Fire EVENT_MODE_CHANGED when a read mode differs from the last one.
+
+        Tells apart changes commanded by Home Assistant, the end of a
+        passive period, and changes made elsewhere (app, firmware).
+        """
+        if mode is None:
+            return
+        previous, self._last_read_mode = self._last_read_mode, mode
+        if previous is None or previous == mode:
+            return
+        command = self._last_command
+        since = None if command is None else round(time.monotonic() - command["monotonic"], 1)
+        commanded = command is not None and command["mode"] == mode and since < MODE_COMMAND_WINDOW
+        passive_expired = (
+            command is not None
+            and command["mode"] == MODE_PASSIVE
+            and command["cd_time"] is not None
+            and since >= command["cd_time"]
+        )
+        data = self.data or {}
+        es = data.get("es") or {}
+        soc = es.get("bat_soc")
+        if soc is None:
+            soc = (data.get("battery") or {}).get("soc")
+        self.hass.bus.async_fire(
+            EVENT_MODE_CHANGED,
+            {
+                "device_mac": self.device_id,
+                "host": self.api.host,
+                "from_mode": previous,
+                "to_mode": mode,
+                "commanded": commanded,
+                "last_command_mode": command["mode"] if command else None,
+                "seconds_since_command": since,
+                "passive_expired": passive_expired,
+                "soc": soc,
+                "ongrid_power": es.get("ongrid_power"),
+            },
+        )
+        if not commanded and not passive_expired:
+            _LOGGER.info(
+                "Mode change not commanded by Home Assistant: %s %s -> %s "
+                "(%s s after last command %s)",
+                self.device_id, previous, mode, since,
+                command["mode"] if command else None,
+            )
 
     async def _fetch_device_info(self, kwargs: dict[str, Any], log_level: int) -> bool:
         """Read Marstek.GetDevice (identity and version checks). True on success."""
@@ -693,6 +768,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             )
 
         _LOGGER.info("%s: mode change to %s accepted", self.name, mode)
+        self._remember_command(config)
         current = (self.data or {}).get("mode") or {}
         self._store_category("mode", {**current, **mode_state_from_config(config)})
         self._publish()

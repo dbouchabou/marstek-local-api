@@ -114,6 +114,12 @@ MODE_PASSIVE: Final = "Passive"
 
 OPERATING_MODES: Final = [MODE_AUTO, MODE_AI, MODE_MANUAL, MODE_PASSIVE]
 
+# Fired when a mode read differs from the previously read mode.
+EVENT_MODE_CHANGED: Final = f"{DOMAIN}_mode_changed"
+# A mode change seen within this many seconds of the matching accepted
+# command is attributed to Home Assistant.
+MODE_COMMAND_WINDOW: Final = 120
+
 # Battery states
 BATTERY_STATE_IDLE: Final = "idle"
 BATTERY_STATE_CHARGING: Final = "charging"
