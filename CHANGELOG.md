@@ -114,17 +114,26 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
 ### Ajouté / modifié (fonction D — disponibilité)
 - Nouveau capteur binaire « Reachable » par batterie (`{mac}_reachable`, connectivité, catégorie
   diagnostic) : la batterie a répondu il y a moins de 2,5 périodes de relevé (sa cadence mesurée) ;
-  attributs `seconds_since_last_message` et `circuit_breaker` (`closed` / `open` / `half_open`).
-  Toujours disponible lui-même.
+  attribut `circuit_breaker` (`closed` / `open` / `half_open`) ; les secondes depuis la dernière
+  réponse restent le capteur « Last message received » (pas d'écriture d'état à chaque publication).
+  Toujours disponible lui-même ; inconnu au démarrage tant que la batterie n'a pas répondu ni dépassé
+  le seuil (pas de « off » à chaque redémarrage).
 - Les entités de batterie (capteurs, capteurs binaires) deviennent indisponibles quand
   la batterie n'est pas joignable, au lieu de garder leur dernière valeur indéfiniment. La disponibilité
   est réévaluée à chaque échéance de l'horloge, même sans réponse : avec un relevé toutes les 120 s,
   une batterie muette passe indisponible au 3ᵉ relevé manqué (360 s après sa dernière réponse).
-- Capteurs binaires : valeur inconnue quand leur catégorie est périmée, comme les capteurs.
+- Capteurs binaires : valeur inconnue quand leur catégorie est périmée, comme les capteurs. En
+  particulier « CT connected » est inconnu en permanence si l'option `poll_em` est désactivée
+  (`EM.GetStatus` n'est plus lu ; avant, il gardait sa dernière valeur).
 - Exceptions : les compteurs d'énergie (`total_increasing`) restent disponibles avec leur dernière valeur
   valide dès que la batterie a répondu une fois depuis le démarrage (indisponibles avant : jamais de
   valeur en retard) ; « Last message received » et « Reachable » restent disponibles.
-- Entités système : disponibles tant qu'au moins une batterie est joignable.
+- Entités système : disponibles tant qu'au moins une batterie est joignable ; leurs compteurs d'énergie
+  gardent leur dernière valeur quand aucune ne répond (pas de trou dans le tableau Énergie), avec la
+  règle de démarrage des totaux.
+- Réponse tardive à `ES.SetMode` : la commande est retenue, le changement de mode lu ensuite est
+  « commandé ». Une commande non confirmée n'est attribuée que jusqu'à l'horizon de fraîcheur du mode
+  (2,5 périodes du palier moyen, 25 min avec 120 s).
 - Les services (`set_passive_mode`, créneaux) et les boutons de mode ne dépendent pas de la
   disponibilité : ils continuent d'essayer une batterie injoignable (fenêtre dégradée de la fonction B)
   et remontent l'erreur « did not answer » si rien ne répond. Les boutons restent disponibles car Home
