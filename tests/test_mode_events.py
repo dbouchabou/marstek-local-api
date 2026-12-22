@@ -84,3 +84,29 @@ async def test_passive_expired(hass, setup, caplog):
     assert data["from_mode"] == "Passive" and data["to_mode"] == "Auto"
     assert data["commanded"] is False and data["passive_expired"] is True
     assert "not commanded" not in caplog.text
+
+
+async def test_spontaneous_switch_seen_despite_frequent_commands(hass, setup, caplog):
+    """Passive commanded every minute, battery back to Auto by itself."""
+    api, c, events = setup
+    passive = {"mode": "Passive", "passive_cfg": {"power": -1000, "cd_time": 300}}
+    api.values["mode"] = {"mode": "Passive"}
+    await c.async_set_mode(passive)
+    await hass.async_block_till_done()
+    events.clear()
+    for _ in range(9):  # one command a minute, the battery switches meanwhile
+        for stamps in (c.category_last_read, c.category_last_updated):
+            for category in stamps:
+                stamps[category] -= 60
+        c._last_update_start -= 60
+        await c.async_set_mode(passive)
+    api.values["mode"] = {"mode": "Auto"}
+    with caplog.at_level(logging.INFO):
+        api.calls.clear()
+        await run(c)  # periodic poll: mode due 540 s after the last read
+        await hass.async_block_till_done()
+    assert api.calls == ["es", "bat", "em", "mode"]
+    assert [(e.data["from_mode"], e.data["to_mode"]) for e in events] == [("Passive", "Auto")]
+    assert events[0].data["commanded"] is False
+    assert events[0].data["passive_expired"] is False
+    assert "Mode change not commanded by Home Assistant: aa Passive -> Auto" in caplog.text

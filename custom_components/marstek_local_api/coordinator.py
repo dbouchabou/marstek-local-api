@@ -401,7 +401,11 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._publisher: Callable[[], None] | None = None
         self._last_command: dict[str, Any] | None = None
         self._last_read_mode: str | None = None
+        # Last cache write of each category (display freshness), and last
+        # successful read from the battery (polling schedule): an accepted
+        # mode command updates the first only.
         self.category_last_updated: dict[str, float] = {}
+        self.category_last_read: dict[str, float] = {}
         self._force_full_poll = False
         self._category_users: dict[str, int] = {}
 
@@ -443,11 +447,14 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """True when the last successful read of a category is too old.
 
         A failed read leaves the category due, so it is retried at the
-        next cycle instead of one full tier period later.
+        next cycle instead of one full tier period later. Only reads count:
+        the local state written after an accepted mode command must not
+        postpone ES.GetMode, or a controller commanding every minute would
+        hide a battery leaving the commanded mode by itself.
         """
         if self._force_full_poll:
             return True
-        last = self.category_last_updated.get(category)
+        last = self.category_last_read.get(category)
         if last is None:
             return True
         nominal = TIER_MULTIPLIERS[CATEGORY_TIERS[category]] * self._interval
@@ -619,17 +626,21 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     # ---- cache and publication ---------------------------------------------
 
-    def _store_category(self, category: str, payload: Any) -> None:
+    def _store_category(self, category: str, payload: Any, *, read: bool = True) -> None:
         """Write one category to the cache, now.
 
         The only writer of ``self.data``: no copy of the cache is ever kept
         across a network wait, so concurrent writers (poll, mode change,
         read-back) never overwrite each other with older values.
+        ``read``: the payload was read from the battery (polling schedule).
         """
         if self.data is None:
             self.data = {}
         self.data[category] = payload
-        self.category_last_updated[category] = time.time()
+        now = time.time()
+        self.category_last_updated[category] = now
+        if read:
+            self.category_last_read[category] = now
 
     def set_publisher(self, publisher: Callable[[], None] | None) -> None:
         """Publish through another coordinator (multi-device entries)."""
@@ -741,8 +752,21 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             self.last_message_timestamp = time.time()
             self._publish()
 
-    def schedule_mode_read_back(self) -> None:
-        """Read the mode back in the background, without waiting for it."""
+    def schedule_mode_read_back(self, commanded_mode: str | None) -> None:
+        """Read the mode back in the background, without waiting for it.
+
+        Skipped when the battery was last read in the commanded mode: right
+        after the command the read-back could only confirm it (no event),
+        and ES.GetMode must stay rare (resets reported on Venus V148). A
+        Passive command repeated every minute then costs no read; the
+        periodic poll, scheduled on real reads, still shows a battery that
+        left the mode by itself.
+        """
+        if commanded_mode is not None and commanded_mode == self._last_read_mode:
+            _LOGGER.debug(
+                "%s: no read-back, mode %s already read", self.name, commanded_mode,
+            )
+            return
         self.hass.async_create_task(
             self.async_poll_mode(), f"{self.name} mode read-back"
         )
@@ -774,10 +798,13 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         _LOGGER.info("%s: mode change to %s accepted", self.name, mode)
         self._remember_command(config)
         current = (self.data or {}).get("mode") or {}
-        self._store_category("mode", {**current, **mode_state_from_config(config)})
+        # Local state, not a read: it does not postpone the periodic ES.GetMode.
+        self._store_category(
+            "mode", {**current, **mode_state_from_config(config)}, read=False,
+        )
         self._publish()
         if read_back:
-            self.schedule_mode_read_back()
+            self.schedule_mode_read_back(mode)
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from the API with time-based polling tiers.
@@ -857,7 +884,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             }
             diagnostic_data.update(_command_diagnostics("es", self.api.get_command_stats(METHOD_ES_STATUS)))
             diagnostic_data.update(_command_diagnostics("bat", self.api.get_command_stats(METHOD_BATTERY_STATUS)))
-            self._store_category("_diagnostic", diagnostic_data)
+            self._store_category("_diagnostic", diagnostic_data, read=False)
             return self.data
 
         except MarstekAPIError as err:

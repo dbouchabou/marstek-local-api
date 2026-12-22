@@ -33,14 +33,14 @@ async def test_tiers_are_time_based_and_out_of_cycle_refresh_does_not_shift(hass
     await run(c)
     api.calls.clear()
     # 1 min later (out of cycle): only fast tier
-    c.category_last_updated = {k: v - 60 for k, v in c.category_last_updated.items()}
+    c.category_last_read = {k: v - 60 for k, v in c.category_last_read.items()}
     c._last_update_start -= 60
     await run(c)
     assert api.calls == ["es", "bat"]
     api.calls.clear()
     # 9.5 min after medium: medium due again (540 s threshold for 600 s)
     for category in ("em", "mode"):
-        c.category_last_updated[category] -= 500
+        c.category_last_read[category] -= 500
     await run(c)
     assert api.calls == ["es", "bat", "em", "mode"]
 

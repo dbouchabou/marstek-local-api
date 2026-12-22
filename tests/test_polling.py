@@ -13,8 +13,10 @@ class _Entry:
 
 def _age(c, seconds, *categories):
     """Pretend the given categories (default: all) were read seconds earlier."""
-    for category in categories or list(c.category_last_updated):
-        c.category_last_updated[category] -= seconds
+    for stamps in (c.category_last_updated, c.category_last_read):
+        for category in categories or list(stamps):
+            if category in stamps:
+                stamps[category] -= seconds
     c._last_update_start -= seconds
 
 
@@ -74,7 +76,7 @@ async def test_wifi_ble_only_read_when_used(hass):
     await run(c)
     assert api.calls == ["es", "bat", "ble"]  # read at once, not 20 min later
     c.unregister_category_use("ble")
-    c.category_last_updated.pop("ble")
+    c.category_last_read.pop("ble")
     api.calls.clear()
     await run(c)
     assert "ble" not in api.calls
@@ -110,3 +112,51 @@ async def test_single_device_entity_declares_category(hass):
     assert c.is_category_used("wifi")
     await entity.async_will_remove_from_hass()
     assert not c.is_category_used("wifi")
+
+
+PASSIVE = {"mode": "Passive", "passive_cfg": {"power": -1500, "cd_time": 600}}
+
+
+async def test_frequent_commands_do_not_postpone_mode_poll(hass):
+    """A Passive command every minute: ES.GetMode still read every ~10 min."""
+    api = FakeApi(mode={"mode": "Auto"})
+    c = make(hass, api)
+    await run(c)
+    api.values["mode"] = {"mode": "Passive"}
+    await c.async_set_mode(PASSIVE)
+    await hass.async_block_till_done()  # read-back: the mode changed
+    api.calls.clear()
+    mode_polls = []
+    for minute in range(1, 11):
+        _age(c, 60)
+        await c.async_set_mode(PASSIVE)  # same mode: no read-back
+        await hass.async_block_till_done()
+        if minute % 2 == 0:  # one poll every 120 s
+            await run(c)
+            if "mode" in api.calls:
+                mode_polls.append(minute)
+            api.calls.clear()
+    # Read at 9 min after the read-back (540 s threshold), not postponed by
+    # the local state written after each accepted command.
+    assert mode_polls == [10]
+    assert len(api.set_calls) == 11
+    # The local state still counts as fresh for display.
+    assert c.is_category_fresh("mode") and c.data["mode"]["mode"] == "Passive"
+
+
+async def test_read_back_only_when_mode_changes(hass):
+    api = FakeApi(mode={"mode": "Auto"})
+    c = make(hass, api)
+    await run(c)
+    api.calls.clear()
+    await c.async_set_mode({"mode": "Auto", "auto_cfg": {"enable": 1}})
+    await hass.async_block_till_done()
+    assert api.calls == []  # already read in Auto: nothing to confirm
+    api.values["mode"] = {"mode": "Passive"}
+    await c.async_set_mode(PASSIVE)
+    await hass.async_block_till_done()
+    assert api.calls == ["mode"]
+    api.calls.clear()
+    await c.async_set_mode(PASSIVE)
+    await hass.async_block_till_done()
+    assert api.calls == []

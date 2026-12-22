@@ -227,7 +227,7 @@ async def _async_write_slots(
         except HomeAssistantError as err:
             _LOGGER.warning("Failed to %s slot %d: %s", action, slot, err)
             failed_slots.append(slot)
-    device_coordinator.schedule_mode_read_back()
+    device_coordinator.schedule_mode_read_back(MODE_MANUAL)
     if failed_slots:
         raise HomeAssistantError(f"Failed to {action} slots: {failed_slots}")
 
