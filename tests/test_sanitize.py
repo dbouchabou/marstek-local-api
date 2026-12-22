@@ -1,8 +1,6 @@
-import sys
 import time
 
-sys.path.insert(0, "/home/claude/marstek/new")
-import sanitize as s  # noqa: E402
+from custom_components.marstek_local_api import sanitize as s
 
 T0 = 1_000_000.0
 

@@ -1,62 +1,12 @@
-import asyncio
-import sys
+import logging
 import time
-from datetime import timedelta
 
-sys.path.insert(0, "/home/claude/marstek/stubs")
-sys.path.insert(0, "/home/claude/marstek/pkg")
+from homeassistant.helpers import issue_registry as ir
 
-from mla import coordinator as co  # noqa: E402
-from mla.device_capabilities import device_supports  # noqa: E402
-from homeassistant.helpers import issue_registry as ir  # noqa: E402
-
-
-class FakeApi:
-    host = "192.168.1.3"
-    is_available = True
-    consecutive_failures = 0
-
-    def __init__(self, es, bat, device=None, mode=None, em=None):
-        self.es, self.bat = es, bat
-        self.device = device or {"device": "VenusE 3.0", "ver": 151, "ble_mac": "aa"}
-        self.mode = mode or {"mode": "Auto"}
-        self.em = em or {"a_power": 100, "total_power": 100}
-        self.calls = []
-
-    async def _r(self, name, value):
-        self.calls.append(name)
-        return dict(value) if value is not None else None
-
-    async def get_device_info(self, **kw): return await self._r("device", self.device)
-    async def get_es_status(self, **kw): return await self._r("es", self.es)
-    async def get_battery_status(self, **kw): return await self._r("bat", self.bat)
-    async def get_em_status(self, **kw): return await self._r("em", self.em)
-    async def get_es_mode(self, **kw): return await self._r("mode", self.mode)
-    async def get_pv_status(self, **kw): return await self._r("pv", {})
-    async def get_wifi_status(self, **kw): return await self._r("wifi", {"rssi": -45})
-    async def get_ble_status(self, **kw): return await self._r("ble", {"state": "connect"})
-    def get_command_stats(self, m): return None
-
-
-class Hass:
-    def __init__(self):
-        self.data = {}
-
-
-def run(c):
-    c.data = asyncio.run(c._async_update_data())
-    return c.data
-
-
-def make(api, mac="aa"):
-    return co.MarstekDataUpdateCoordinator(Hass(), api, "VenusE 3.0", 151, "VenusE 3.0", 120, None, mac)
-
-
-ES = {"bat_soc": 26, "bat_cap": 5120, "pv_power": 0, "ongrid_power": 312, "offgrid_power": 0,
-      "total_pv_energy": 0, "total_grid_output_energy": 1000, "total_grid_input_energy": 2000,
-      "total_load_energy": 0}
-BAT = {"soc": 26, "bat_temp": 24, "bat_capacity": 1331, "rated_capacity": 5120,
-       "charg_flag": True, "dischrg_flag": True}
+from custom_components.marstek_local_api import coordinator as co
+from custom_components.marstek_local_api.const import DOMAIN
+from custom_components.marstek_local_api.device_capabilities import device_supports
+from fakes import BAT, ES, FakeApi, make, run
 
 
 def test_capabilities():
@@ -67,38 +17,37 @@ def test_capabilities():
     assert not device_supports("VenusE mini", "pv")
 
 
-def test_first_update_derives_power_and_skips_pv():
+async def test_first_update_derives_power_and_skips_pv(hass):
     api = FakeApi(ES, BAT)
-    c = make(api)
-    data = run(c)
+    c = make(hass, api)
+    data = await run(c)
     assert data["es"]["bat_power"] == -312 and data["es"]["bat_power_derived"]
     assert "pv" not in api.calls
     assert api.calls == ["device", "es", "bat", "em", "mode"]
     assert c.is_category_fresh("em") and c.is_category_fresh("es")
 
 
-def test_tiers_are_time_based_and_out_of_cycle_refresh_does_not_shift():
+async def test_tiers_are_time_based_and_out_of_cycle_refresh_does_not_shift(hass):
     api = FakeApi(ES, BAT)
-    c = make(api)
-    run(c)
-    c.data = c.data
+    c = make(hass, api)
+    await run(c)
     api.calls.clear()
     # 1 min later (out of cycle): only fast tier
     c.tier_last_polled = {k: v - 60 for k, v in c.tier_last_polled.items()}
     c._last_update_start -= 60
-    run(c)
+    await run(c)
     assert api.calls == ["es", "bat"]
     api.calls.clear()
     # 9.5 min after medium: medium due again (540 s threshold for 600 s)
     c.tier_last_polled["medium"] -= 500
-    run(c)
+    await run(c)
     assert api.calls == ["es", "bat", "em", "mode"]
 
 
-def test_staleness_uses_measured_cycle():
+async def test_staleness_uses_measured_cycle(hass):
     api = FakeApi(ES, BAT)
-    c = make(api)
-    run(c)
+    c = make(hass, api)
+    await run(c)
     c._actual_interval = 148
     now = time.time()
     c.category_last_updated["es"] = now - 360   # old rule (3x120) would say stale
@@ -109,56 +58,46 @@ def test_staleness_uses_measured_cycle():
     assert c.is_category_fresh("em")
 
 
-def test_spike_filtered_in_coordinator():
+async def test_spike_filtered_in_coordinator(hass):
     api = FakeApi(ES, BAT)
-    c = make(api)
-    run(c)
+    c = make(hass, api)
+    await run(c)
     api.es = {**ES, "total_grid_input_energy": 42949674060834, "ongrid_power": 4294967295226}
     api.bat = {**BAT, "bat_temp": 53689047632}
-    data = run(c)
+    data = await run(c)
     assert data["es"]["total_grid_input_energy"] == 2000
     assert data["es"]["ongrid_power"] == 312
     assert data["battery"]["bat_temp"] == 24
     assert data["_diagnostic"]["rejected_values"]["battery.bat_temp"] == 1
 
 
-def test_identity_issue():
+class _Entry:
+    def __init__(self, entry_id, data):
+        self.entry_id = entry_id
+        self.options = {}
+        self.data = data
+
+
+async def test_identity_issue(hass):
     api = FakeApi(ES, BAT, device={"device": "VenusE 3.0", "ver": 148, "ble_mac": "9030d61e4dac"})
-
-    class Entry:
-        entry_id = "e1"
-        options = {}
-        data = {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]}
-
-    hass = Hass()
-
-    class CE:
-        def async_update_entry(self, entry, data): entry.data = data
-    hass.config_entries = CE()
-
-    class Reg:
-        def async_get_device(self, identifiers): return None
-    hass.dev_reg = Reg()
-    c = co.MarstekDataUpdateCoordinator(hass, api, "VenusE 3.0", 148, "VenusE 3.0", 120, Entry(), "bc2a33601e57")
-    run(c)
-    assert "identity_bc2a33601e57" in ir.CREATED
+    entry = _Entry("e1", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
+    c = co.MarstekDataUpdateCoordinator(hass, api, "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "bc2a33601e57")
+    issues = ir.async_get(hass)
+    await run(c)
+    assert issues.async_get_issue(DOMAIN, "identity_bc2a33601e57") is not None
     api.device = {"device": "VenusE 3.0", "ver": 151, "ble_mac": "bc2a33601e57"}
     c._store_device_info({}, api.device)
-    assert "identity_bc2a33601e57" not in ir.CREATED
-    assert Entry.data["devices"][0]["firmware"] == 151 or c.firmware_version == 151
+    assert issues.async_get_issue(DOMAIN, "identity_bc2a33601e57") is None
+    assert entry.data["devices"][0]["firmware"] == 151 and c.firmware_version == 151
 
 
-def test_aggregates_exclude_stale_and_counters_monotonic():
-    class Entry:
-        entry_id = "e1"
-        options = {}
-
-    m = co.MarstekMultiDeviceCoordinator(Hass(), [{"ble_mac": "a"}, {"ble_mac": "b"}], 120, Entry())
-    a = make(FakeApi(ES, BAT), "a")
-    b = make(FakeApi({**ES, "ongrid_power": -2489, "total_grid_input_energy": 5000}, BAT), "b")
+async def test_aggregates_exclude_stale_and_counters_monotonic(hass):
+    m = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": "a"}, {"ble_mac": "b"}], 120, _Entry("e1", {}))
+    a = make(hass, FakeApi(ES, BAT), "a")
+    b = make(hass, FakeApi({**ES, "ongrid_power": -2489, "total_grid_input_energy": 5000}, BAT), "b")
     m.device_coordinators = {"a": a, "b": b}
     for c in (a, b):
-        run(c)
+        await run(c)
     agg = m._calculate_aggregates()
     assert agg["total_grid_import"] == 7000
     assert agg["total_battery_power"] == -312 + 2489
@@ -180,23 +119,22 @@ def test_combined_state():
     assert co._combined_state(["charging", "charging"]) == "charging"
 
 
-def test_publish_keeps_schedule():
-    c = make(FakeApi(ES, BAT))
+async def test_publish_keeps_schedule(hass):
+    c = make(hass, FakeApi(ES, BAT))
+    notified = []
+    c.async_add_listener(lambda: notified.append(1))
+    scheduled = c._unsub_refresh
+    assert scheduled is not None
     c.async_set_updated_data({"x": 1})
-    assert c.data == {"x": 1} and c.notified == 1 and c.last_update_success
+    assert c.data == {"x": 1} and notified == [1] and c.last_update_success
+    assert c._unsub_refresh is scheduled  # next poll not postponed
+    c._unschedule_refresh()
 
 
-def test_identity_warned_once(caplog):
-    import logging
+async def test_identity_warned_once(hass, caplog):
     api = FakeApi(ES, BAT, device={"device": "VenusE 3.0", "ver": 148, "ble_mac": "9030d61e4dac"})
-
-    class Entry:
-        entry_id = "e2"
-        options = {}
-        data = {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]}
-
-    hass = Hass()
-    c = co.MarstekDataUpdateCoordinator(hass, api, "VenusE 3.0", 148, "VenusE 3.0", 120, Entry(), "bc2a33601e57")
+    entry = _Entry("e2", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
+    c = co.MarstekDataUpdateCoordinator(hass, api, "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "bc2a33601e57")
     with caplog.at_level(logging.WARNING):
         for _ in range(3):
             c._check_identity(api.device)
