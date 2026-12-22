@@ -1,0 +1,177 @@
+"""Mode changes: one path (async_set_mode), cache never overwritten, publication."""
+import asyncio
+
+import pytest
+from homeassistant.exceptions import HomeAssistantError
+
+from custom_components.marstek_local_api import button as btn
+from custom_components.marstek_local_api import coordinator as co
+from custom_components.marstek_local_api import services as svc
+from custom_components.marstek_local_api.const import DOMAIN
+from fakes import FakeApi, make, run
+
+PASSIVE = {"mode": "Passive", "passive_cfg": {"power": -1500, "cd_time": 600}}
+
+
+class _Entry:
+    entry_id = "e1"
+    options = {}
+    data = {}
+
+
+def _multi(hass, api, mac="aa"):
+    multi = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": mac}], 120, _Entry())
+    device = make(hass, api, mac)
+    device.set_publisher(multi.async_publish)
+    multi.device_coordinators = {mac: device}
+    return multi, device
+
+
+async def test_mode_command_during_poll_is_not_overwritten(hass):
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    gate = api.gates["bat"] = asyncio.Event()
+    poll = asyncio.create_task(run(c))
+    await asyncio.sleep(0)
+    assert api.calls[-1] == "bat"  # poll waits for the battery
+    await c.async_set_mode(PASSIVE, read_back=False)
+    gate.set()
+    data = await poll
+    assert data["mode"]["mode"] == "Passive"
+    assert data["mode"]["passive_cfg"] == {"power": -1500, "cd_time": 600}
+    assert c.data["mode"]["mode"] == "Passive"
+
+
+async def test_poll_mode_does_not_restore_old_measurements(hass):
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    gate = api.gates["mode"] = asyncio.Event()
+    read_back = asyncio.create_task(c.async_poll_mode())
+    await asyncio.sleep(0)
+    c._store_category("es", {**c.data["es"], "ongrid_power": 999})
+    gate.set()
+    await read_back
+    assert c.data["es"]["ongrid_power"] == 999
+
+
+async def test_single_device_publication(hass):
+    c = make(hass, FakeApi())
+    await run(c)
+    notified = []
+    c.async_add_listener(lambda: notified.append(c.data["mode"]["mode"]))
+    await c.async_set_mode(PASSIVE, read_back=False)
+    assert notified == ["Passive"]
+    c._unschedule_refresh()
+
+
+async def test_multi_device_publication_goes_through_system(hass):
+    api = FakeApi()
+    multi, device = _multi(hass, api)
+    await run(device)
+    notified = []
+    multi.async_add_listener(
+        lambda: notified.append(multi.data["devices"]["aa"]["mode"]["mode"])
+    )
+    api.values["mode"] = {"mode": "Passive"}
+    await device.async_set_mode(PASSIVE)
+    await hass.async_block_till_done()  # background read-back
+    # Local state published, then the read-back, both through the system.
+    assert notified == ["Passive", "Passive"]
+    assert api.calls[-1] == "mode"
+    multi._unschedule_refresh()
+
+
+@pytest.mark.parametrize("multi_device", [False, True])
+async def test_button_sends_one_command(hass, multi_device):
+    api = FakeApi()
+    if multi_device:
+        multi, device = _multi(hass, api)
+        button = btn.MarstekMultiDeviceAutoModeButton(multi, device, "aa", {"device": "VenusE 3.0"})
+    else:
+        device = make(hass, api)
+
+        class Entry:
+            data = {"ble_mac": "aa", "device": "VenusE 3.0"}
+
+        button = btn.MarstekAutoModeButton(device, Entry())
+    await run(device)
+    await button.async_press()
+    await hass.async_block_till_done()
+    assert api.set_calls == [{"mode": "Auto", "auto_cfg": {"enable": 1}}]
+    assert device.data["mode"]["mode"] == "Auto"
+    # Refused / no answer: one command each, two distinct messages, no retry.
+    api.set_calls.clear()
+    api.set_result = False
+    with pytest.raises(HomeAssistantError, match="refused"):
+        await button.async_press()
+    api.set_result = None
+    with pytest.raises(HomeAssistantError, match="did not answer"):
+        await button.async_press()
+    assert len(api.set_calls) == 2
+
+
+@pytest.fixture
+async def services(hass, monkeypatch):
+    """Registered services, every device_id resolving to one battery."""
+    api = FakeApi()
+    device = make(hass, api)
+    await run(device)
+    hass.data.setdefault(DOMAIN, {})
+    monkeypatch.setattr(svc, "_resolve_device_coordinator", lambda _hass, _id: device)
+    await svc.async_setup_services(hass)
+    yield api, device
+    await svc.async_unload_services(hass)
+
+
+async def _call(hass, service, data):
+    await hass.services.async_call(DOMAIN, service, {"device_id": "x", **data}, blocking=True)
+    await hass.async_block_till_done()
+
+
+async def test_passive_service_sends_one_command(hass, services):
+    api, device = services
+    await _call(hass, "set_passive_mode", {"power": -1500, "duration": 600})
+    assert api.set_calls == [PASSIVE]
+    assert api.calls[-1] == "mode"  # read back
+    api.set_calls.clear()
+    api.set_result = False
+    with pytest.raises(HomeAssistantError, match="refused"):
+        await _call(hass, "set_passive_mode", {"power": -1500, "duration": 600})
+    api.set_result = None
+    with pytest.raises(HomeAssistantError, match="did not answer"):
+        await _call(hass, "set_passive_mode", {"power": -1500, "duration": 600})
+    assert len(api.set_calls) == 2
+
+
+async def test_manual_schedule_service(hass, services):
+    api, device = services
+    await _call(hass, "set_manual_schedule", {
+        "time_num": 2, "start_time": "08:00", "end_time": "16:00",
+        "days": ["mon", "tue"], "power": -2000,
+    })
+    assert api.set_calls == [{"mode": "Manual", "manual_cfg": {
+        "time_num": 2, "start_time": "08:00", "end_time": "16:00",
+        "week_set": 3, "power": -2000, "enable": 1,
+    }}]
+    assert device.data["mode"]["mode"] in ("Manual", "Auto")  # read back wins
+
+
+async def test_multi_slot_services_read_back_once(hass, services):
+    api, device = services
+    api.calls.clear()
+    await _call(hass, "set_manual_schedules", {"schedules": [
+        {"time_num": 0, "start_time": "08:00", "end_time": "16:00", "power": -2000},
+        {"time_num": 1, "start_time": "18:00", "end_time": "22:00", "power": 800},
+    ]})
+    assert [c["manual_cfg"]["time_num"] for c in api.set_calls] == [0, 1]
+    assert api.calls == ["mode"]
+    api.set_calls.clear()
+    api.calls.clear()
+    await _call(hass, "clear_manual_schedules", {})
+    assert [c["manual_cfg"]["enable"] for c in api.set_calls] == [0] * 10
+    assert api.calls == ["mode"]
+    api.set_result = False
+    with pytest.raises(HomeAssistantError, match=r"slots: \[0, 1"):
+        await _call(hass, "clear_manual_schedules", {})

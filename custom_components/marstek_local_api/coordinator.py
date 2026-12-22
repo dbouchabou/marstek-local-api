@@ -6,10 +6,12 @@ from datetime import timedelta
 import logging
 import random
 import time
+from collections.abc import Callable
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -26,6 +28,10 @@ from .const import (
     DOMAIN,
     METHOD_BATTERY_STATUS,
     METHOD_ES_STATUS,
+    MODE_AI,
+    MODE_AUTO,
+    MODE_MANUAL,
+    MODE_PASSIVE,
     STALENESS_MISSED_POLLS,
     STORAGE_SAVE_DELAY,
     STORAGE_VERSION,
@@ -77,6 +83,25 @@ def device_key(device: dict[str, Any]) -> str | None:
 
 def _clean_mac(mac: str | None) -> str:
     return (mac or "").replace(":", "").lower()
+
+
+# ES.SetMode configuration block of each mode.
+_MODE_CFG_KEYS: dict[str, str] = {
+    MODE_AUTO: "auto_cfg",
+    MODE_AI: "ai_cfg",
+    MODE_MANUAL: "manual_cfg",
+    MODE_PASSIVE: "passive_cfg",
+}
+
+
+def mode_state_from_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Cached "mode" state implied by an accepted ES.SetMode configuration."""
+    mode = config.get("mode")
+    state: dict[str, Any] = {"mode": mode}
+    cfg_key = _MODE_CFG_KEYS.get(mode)
+    if cfg_key and cfg_key in config:
+        state[cfg_key] = dict(config[cfg_key])
+    return state
 
 
 
@@ -163,6 +188,9 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 device_mac=mac,
             )
             coordinator.sanitizer.load_state((stored.get("devices") or {}).get(mac))
+            # A battery's own publications (mode change, read-back) go
+            # through the system coordinator, which owns the listeners.
+            coordinator.set_publisher(self.async_publish)
             self.device_coordinators[mac] = coordinator
 
     def get_device_macs(self) -> list[str]:
@@ -365,6 +393,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._device_mac = device_mac
         self._identity_reported: str | None = None
         self.sanitizer = PayloadSanitizer(f"Marstek {device_name} {device_mac or ''}".strip())
+        self._publisher: Callable[[], None] | None = None
         self.tier_last_polled: dict[str, float] = {}
         self.category_last_updated: dict[str, float] = {}
 
@@ -518,9 +547,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             entry_data["skip_reload"] = True
         self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
 
-    def _store_device_info(self, data: dict[str, Any], device_info: dict) -> None:
-        data["device"] = device_info
-        self.category_last_updated["device"] = time.time()
+    def _store_device_info(self, device_info: dict) -> None:
+        self._store_category("device", device_info)
         self._check_identity(device_info)
         self._update_device_version(device_info)
 
@@ -545,9 +573,33 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             payload["bat_power_derived"] = payload["bat_power"] is not None
         return payload
 
+    # ---- cache and publication ---------------------------------------------
+
+    def _store_category(self, category: str, payload: Any) -> None:
+        """Write one category to the cache, now.
+
+        The only writer of ``self.data``: no copy of the cache is ever kept
+        across a network wait, so concurrent writers (poll, mode change,
+        read-back) never overwrite each other with older values.
+        """
+        if self.data is None:
+            self.data = {}
+        self.data[category] = payload
+        self.category_last_updated[category] = time.time()
+
+    def set_publisher(self, publisher: Callable[[], None] | None) -> None:
+        """Publish through another coordinator (multi-device entries)."""
+        self._publisher = publisher
+
+    def _publish(self) -> None:
+        """Notify listeners of the current cache without polling."""
+        if self._publisher is not None:
+            self._publisher()
+        else:
+            self.async_set_updated_data(self.data)
+
     async def _fetch(
         self,
-        data: dict[str, Any],
         category: str,
         request,
         kwargs: dict[str, Any],
@@ -560,16 +612,51 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return False
         if not result:
             return False
-        data[category] = self._process(category, result)
-        self.category_last_updated[category] = time.time()
+        self._store_category(category, self._process(category, result))
         return True
 
     async def async_poll_mode(self) -> None:
         """Read the operating mode now (after a mode change) and publish it."""
-        data = dict(self.data or {})
-        if await self._fetch(data, "mode", self.api.get_es_mode, {}):
+        if await self._fetch("mode", self.api.get_es_mode, {}):
             self.last_message_timestamp = time.time()
-            self.async_set_updated_data(data)
+            self._publish()
+
+    def schedule_mode_read_back(self) -> None:
+        """Read the mode back in the background, without waiting for it."""
+        self.hass.async_create_task(
+            self.async_poll_mode(), f"{self.name} mode read-back"
+        )
+
+    async def async_set_mode(self, config: dict[str, Any], read_back: bool = True) -> None:
+        """Change the operating mode: the single path for buttons and services.
+
+        The API already retries ES.SetMode; nothing is retried here. Raises
+        HomeAssistantError with distinct messages for a refusal and for a
+        missing answer.
+        """
+        mode = config.get("mode")
+        target = self._device_mac or self.api.host
+        try:
+            accepted = await self.api.set_es_mode(config)
+        except MarstekAPIError as err:
+            raise HomeAssistantError(
+                f"Battery {target} did not answer the change to {mode} mode: {err}"
+            ) from err
+        except Exception as err:  # noqa: BLE001  socket errors
+            raise HomeAssistantError(
+                f"Battery {target} could not be reached for the change to {mode} mode: {err}"
+            ) from err
+        if not accepted:
+            raise HomeAssistantError(
+                f"Battery {target} refused the change to {mode} mode"
+            )
+
+        _LOGGER.info("%s: mode change to %s accepted", self.name, mode)
+        current = (self.data or {}).get("mode") or {}
+        self._store_category("mode", {**current, **mode_state_from_config(config)})
+        self._publish()
+        if read_back:
+            self.schedule_mode_read_back()
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data from the API with time-based polling tiers.
@@ -577,7 +664,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         Inter-command spacing is handled by MarstekUDPClient's request_delay
         and its lock guarantees one command in flight per battery.
         """
-        is_first_update = self.data is None
+        # Not "self.data is None": a mode change may fill the cache first.
+        is_first_update = self.update_count == 0
         try:
             now = time.time()
             if self._last_update_start is not None:
@@ -590,7 +678,6 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                     )
             self._last_update_start = now
 
-            data = dict(self.data) if self.data else {}
             successes = 0
 
             def kwargs() -> dict[str, Any]:
@@ -603,7 +690,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 try:
                     device_info = await self.api.get_device_info(**kwargs())
                     if device_info:
-                        self._store_device_info(data, device_info)
+                        self._store_device_info(device_info)
                         successes += 1
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.warning("Failed to get device info on first update: %s", err)
@@ -613,29 +700,29 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 due[TIER_SLOW] = False  # device info just fetched above
 
             # Fast tier: energy system and battery.
-            successes += await self._fetch(data, "es", self.api.get_es_status, kwargs())
-            successes += await self._fetch(data, "battery", self.api.get_battery_status, kwargs())
+            successes += await self._fetch("es", self.api.get_es_status, kwargs())
+            successes += await self._fetch("battery", self.api.get_battery_status, kwargs())
             self.tier_last_polled[TIER_FAST] = now
 
             if due[TIER_MEDIUM] and (successes or not is_first_update):
                 # EM.GetStatus can be disabled when CT data comes from
                 # elsewhere (poll_em option).
                 if self.poll_em:
-                    successes += await self._fetch(data, "em", self.api.get_em_status, kwargs())
+                    successes += await self._fetch("em", self.api.get_em_status, kwargs())
                 # PV.GetStatus only exists on models with a PV input.
                 if device_supports(self.device_model, "pv"):
-                    successes += await self._fetch(data, "pv", self.api.get_pv_status, kwargs())
+                    successes += await self._fetch("pv", self.api.get_pv_status, kwargs())
                 # ES.GetMode polling may be disabled (resets reported on
                 # Venus V148, jaapp/ha-marstek-local-api#111).
                 if self.poll_mode:
-                    successes += await self._fetch(data, "mode", self.api.get_es_mode, kwargs())
+                    successes += await self._fetch("mode", self.api.get_es_mode, kwargs())
                 self.tier_last_polled[TIER_MEDIUM] = now
 
             if due[TIER_SLOW] and successes:
                 try:
                     device_info = await self.api.get_device_info(**kwargs())
                     if device_info:
-                        self._store_device_info(data, device_info)
+                        self._store_device_info(device_info)
                         successes += 1
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.debug("Failed to get device info: %s", err)
@@ -643,7 +730,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                     ("wifi", self.api.get_wifi_status),
                     ("ble", self.api.get_ble_status),
                 ):
-                    successes += await self._fetch(data, category, request, kwargs())
+                    successes += await self._fetch(category, request, kwargs())
                 self.tier_last_polled[TIER_SLOW] = now
             elif is_first_update:
                 # Wifi/BLE are first read one slow period after startup.
@@ -666,8 +753,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             }
             diagnostic_data.update(_command_diagnostics("es", self.api.get_command_stats(METHOD_ES_STATUS)))
             diagnostic_data.update(_command_diagnostics("bat", self.api.get_command_stats(METHOD_BATTERY_STATUS)))
-            data["_diagnostic"] = diagnostic_data
-            return data
+            self._store_category("_diagnostic", diagnostic_data)
+            return self.data
 
         except MarstekAPIError as err:
             if is_first_update:

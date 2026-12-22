@@ -1,7 +1,6 @@
 """Service helpers for the Marstek Local API integration."""
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import time
 
@@ -91,11 +90,11 @@ SERVICE_SET_PASSIVE_MODE_SCHEMA = vol.Schema(
 )
 
 
-def _resolve_device_context(
+def _resolve_device_coordinator(
     hass: HomeAssistant,
     device_id: str,
-) -> tuple[MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator | None, str | None]:
-    """Resolve the per-device coordinator (and aggregate coordinator if any) for a Home Assistant device."""
+) -> MarstekDataUpdateCoordinator:
+    """Resolve the battery coordinator of a Home Assistant device."""
     domain_data = hass.data.get(DOMAIN)
     if not domain_data:
         raise HomeAssistantError("Integration has no active entries")
@@ -120,7 +119,7 @@ def _resolve_device_context(
             continue
 
         if isinstance(coordinator, MarstekDataUpdateCoordinator):
-            return coordinator, None, None
+            return coordinator
 
         device_identifier: str | None = None
         for domain, identifier in device_entry.identifiers:
@@ -144,7 +143,6 @@ def _resolve_device_context(
             for mac, candidate in coordinator.device_coordinators.items():
                 if mac.lower() == device_identifier.lower():
                     device_coordinator = candidate
-                    device_identifier = mac
                     break
 
         if device_coordinator is None:
@@ -152,54 +150,66 @@ def _resolve_device_context(
                 f"Could not find device coordinator for device {device_id}"
             )
 
-        return device_coordinator, coordinator, device_identifier
+        return device_coordinator
 
     raise HomeAssistantError(
         f"Device {device_id} is not part of an active Marstek config entry"
     )
 
 
-async def _refresh_after_write(
-    device_coordinator: MarstekDataUpdateCoordinator,
-    aggregate_coordinator: MarstekMultiDeviceCoordinator | None,
-) -> None:
-    """Read back the operating mode after a write (one command, no full poll)."""
-    try:
-        await device_coordinator.async_poll_mode()
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.warning("Failed to refresh device coordinator after write: %s", err)
+def _manual_config(
+    time_num: int,
+    start_time: str,
+    end_time: str,
+    week_set: int,
+    power: int,
+    enable: int,
+) -> dict:
+    """ES.SetMode configuration writing one manual schedule slot."""
+    return {
+        "mode": MODE_MANUAL,
+        "manual_cfg": {
+            "time_num": time_num,
+            "start_time": start_time,
+            "end_time": end_time,
+            "week_set": week_set,
+            "power": power,
+            "enable": enable,
+        },
+    }
 
-    if aggregate_coordinator:
+
+def _schedule_config(schedule: dict) -> dict:
+    """ES.SetMode configuration of a validated service schedule."""
+    start_time: time = schedule["start_time"]
+    end_time: time = schedule["end_time"]
+    return _manual_config(
+        schedule["time_num"],
+        start_time.strftime("%H:%M"),
+        end_time.strftime("%H:%M"),
+        _days_to_week_set(schedule["days"]),
+        schedule["power"],
+        1 if schedule["enabled"] else 0,
+    )
+
+
+async def _async_write_slots(
+    device_coordinator: MarstekDataUpdateCoordinator,
+    configs: list[dict],
+    action: str,
+) -> None:
+    """Write several manual slots, then read the mode back once."""
+    failed_slots = []
+    for config in configs:
+        slot = config["manual_cfg"]["time_num"]
         try:
-            aggregate_coordinator.async_publish()
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("Failed to refresh aggregate coordinator after write: %s", err)
-
-
-def _apply_local_mode_state(
-    device_coordinator: MarstekDataUpdateCoordinator,
-    aggregate_coordinator: MarstekMultiDeviceCoordinator | None,
-    device_identifier: str | None,
-    mode: str,
-    mode_payload: dict | None = None,
-) -> None:
-    """Update cached coordinator data so operating mode sensors reflect changes immediately."""
-    device_data = dict(device_coordinator.data or {})
-    mode_state: dict[str, object] = {"mode": mode}
-    if mode_payload:
-        mode_state.update(mode_payload)
-
-    current_mode = dict(device_data.get("mode") or {})
-    current_mode.update(mode_state)
-    device_data["mode"] = current_mode
-    device_coordinator.async_set_updated_data(device_data)
-
-    if aggregate_coordinator and device_identifier:
-        aggregate_data = dict(aggregate_coordinator.data or {})
-        devices = dict(aggregate_data.get("devices") or {})
-        devices[device_identifier] = device_data
-        aggregate_data["devices"] = devices
-        aggregate_coordinator.async_set_updated_data(aggregate_data)
+            await device_coordinator.async_set_mode(config, read_back=False)
+        except HomeAssistantError as err:
+            _LOGGER.warning("Failed to %s slot %d: %s", action, slot, err)
+            failed_slots.append(slot)
+    device_coordinator.schedule_mode_read_back()
+    if failed_slots:
+        raise HomeAssistantError(f"Failed to {action} slots: {failed_slots}")
 
 
 async def async_setup_services(hass: HomeAssistant) -> None:
@@ -266,196 +276,25 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def _async_set_manual_schedule(call: ServiceCall) -> None:
         """Set a single manual mode schedule."""
-        device_id = call.data["device_id"]
-        time_num = call.data["time_num"]
-        start_time: time = call.data["start_time"]
-        end_time: time = call.data["end_time"]
-        days = call.data["days"]
-        power = call.data["power"]
-        enabled = call.data["enabled"]
-
-        device_coordinator, aggregate_coordinator, device_identifier = _resolve_device_context(
-            hass,
-            device_id,
-        )
-        target_label = device_identifier or device_id
-
-        # Build manual_cfg
-        manual_cfg = {
-            "time_num": time_num,
-            "start_time": start_time.strftime("%H:%M"),
-            "end_time": end_time.strftime("%H:%M"),
-            "week_set": _days_to_week_set(days),
-            "power": power,
-            "enable": 1 if enabled else 0,
-        }
-
-        config = {
-            "mode": MODE_MANUAL,
-            "manual_cfg": manual_cfg,
-        }
-
-        # Set mode via API
-        try:
-            success = await device_coordinator.api.set_es_mode(config)
-            if success:
-                _LOGGER.info(
-                    "Successfully set manual schedule %d for %s",
-                    time_num,
-                    target_label,
-                )
-                _apply_local_mode_state(
-                    device_coordinator,
-                    aggregate_coordinator,
-                    device_identifier,
-                    MODE_MANUAL,
-                    {"manual_cfg": manual_cfg},
-                )
-                hass.async_create_task(
-                    _refresh_after_write(device_coordinator, aggregate_coordinator)
-                )
-            else:
-                raise HomeAssistantError(
-                    f"Device rejected schedule configuration for slot {time_num}"
-                )
-        except Exception as err:
-            _LOGGER.error("Error setting manual schedule: %s", err)
-            raise HomeAssistantError(f"Failed to set manual schedule: {err}") from err
+        device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
+        await device_coordinator.async_set_mode(_schedule_config(call.data))
 
     async def _async_set_manual_schedules(call: ServiceCall) -> None:
         """Set multiple manual mode schedules at once."""
-        device_id = call.data["device_id"]
-        schedules = call.data["schedules"]
-
-        device_coordinator, aggregate_coordinator, device_identifier = _resolve_device_context(
-            hass,
-            device_id,
-        )
-        target_label = device_identifier or device_id
-
-        _LOGGER.info("Setting %d manual schedules for %s", len(schedules), target_label)
-
-        failed_slots = []
-        any_success = False
-
-        # Set each schedule sequentially
-        for schedule in schedules:
-            time_num = schedule["time_num"]
-            start_time: time = schedule["start_time"]
-            end_time: time = schedule["end_time"]
-            days = schedule["days"]
-            power = schedule["power"]
-            enabled = schedule["enabled"]
-
-            manual_cfg = {
-                "time_num": time_num,
-                "start_time": start_time.strftime("%H:%M"),
-                "end_time": end_time.strftime("%H:%M"),
-                "week_set": _days_to_week_set(days),
-                "power": power,
-                "enable": 1 if enabled else 0,
-            }
-
-            config = {
-                "mode": MODE_MANUAL,
-                "manual_cfg": manual_cfg,
-            }
-
-            try:
-                success = await device_coordinator.api.set_es_mode(config)
-                if success:
-                    _LOGGER.debug("Successfully set schedule slot %d", time_num)
-                    any_success = True
-                else:
-                    _LOGGER.warning("Device rejected schedule slot %d", time_num)
-                    failed_slots.append(time_num)
-            except Exception as err:
-                _LOGGER.error("Error setting schedule slot %d: %s", time_num, err)
-                failed_slots.append(time_num)
-
-            # Small delay between calls for reliability
-            await asyncio.sleep(0.5)
-
-        # Refresh coordinator after all schedules are set
-        if any_success:
-            _apply_local_mode_state(
-                device_coordinator,
-                aggregate_coordinator,
-                device_identifier,
-                MODE_MANUAL,
-            )
-        hass.async_create_task(
-            _refresh_after_write(device_coordinator, aggregate_coordinator)
-        )
-
-        if failed_slots:
-            raise HomeAssistantError(
-                f"Failed to set schedules for slots: {failed_slots}"
-            )
-
-        _LOGGER.info("Successfully set all %d schedules", len(schedules))
+        device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
+        configs = [_schedule_config(schedule) for schedule in call.data["schedules"]]
+        _LOGGER.info("Setting %d manual schedules for %s", len(configs), device_coordinator.name)
+        await _async_write_slots(device_coordinator, configs, "set schedules for")
 
     async def _async_clear_manual_schedules(call: ServiceCall) -> None:
         """Clear all manual schedules by disabling all slots."""
-        device_id = call.data["device_id"]
-
-        device_coordinator, aggregate_coordinator, device_identifier = _resolve_device_context(
-            hass,
-            device_id,
-        )
-        target_label = device_identifier or device_id
-
-        _LOGGER.info("Clearing all manual schedules for %s", target_label)
-
-        failed_slots = []
-        any_success = False
-
-        # Disable all 10 schedule slots
-        for i in range(MAX_SCHEDULE_SLOTS):
-            config = {
-                "mode": MODE_MANUAL,
-                "manual_cfg": {
-                    "time_num": i,
-                    "start_time": "00:00",
-                    "end_time": "00:00",
-                    "week_set": 0,  # No days
-                    "power": 0,
-                    "enable": 0,  # Disabled
-                },
-            }
-
-            try:
-                success = await device_coordinator.api.set_es_mode(config)
-                if success:
-                    any_success = True
-                else:
-                    _LOGGER.warning("Device rejected clearing schedule slot %d", i)
-                    failed_slots.append(i)
-            except Exception as err:
-                _LOGGER.error("Error clearing schedule slot %d: %s", i, err)
-                failed_slots.append(i)
-
-            # Small delay between calls
-            await asyncio.sleep(0.3)
-
-        # Refresh coordinator
-        if any_success:
-            _apply_local_mode_state(
-                device_coordinator,
-                aggregate_coordinator,
-                device_identifier,
-                MODE_MANUAL,
-            )
-        hass.async_create_task(
-            _refresh_after_write(device_coordinator, aggregate_coordinator)
-        )
-
-        if failed_slots:
-            raise HomeAssistantError(
-                f"Failed to clear schedules for slots: {failed_slots}"
-            )
-
-        _LOGGER.info("Successfully cleared all manual schedules")
+        device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
+        _LOGGER.info("Clearing all manual schedules for %s", device_coordinator.name)
+        configs = [
+            _manual_config(slot, "00:00", "00:00", 0, 0, 0)
+            for slot in range(MAX_SCHEDULE_SLOTS)
+        ]
+        await _async_write_slots(device_coordinator, configs, "clear schedules for")
 
     hass.services.async_register(
         DOMAIN,
@@ -480,52 +319,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def _async_set_passive_mode(call: ServiceCall) -> None:
         """Set passive mode with specified power and duration."""
-        device_id = call.data["device_id"]
-        power = call.data["power"]
-        duration = call.data["duration"]
-
-        device_coordinator, aggregate_coordinator, device_identifier = _resolve_device_context(
-            hass,
-            device_id,
+        device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
+        await device_coordinator.async_set_mode(
+            {
+                "mode": MODE_PASSIVE,
+                "passive_cfg": {"power": call.data["power"], "cd_time": call.data["duration"]},
+            }
         )
-        target_label = device_identifier or device_id
-
-        # Build passive mode config
-        config = {
-            "mode": MODE_PASSIVE,
-            "passive_cfg": {
-                "power": power,
-                "cd_time": duration,
-            },
-        }
-
-        # Set mode via API
-        try:
-            success = await device_coordinator.api.set_es_mode(config)
-            if success:
-                _LOGGER.info(
-                    "Successfully set passive mode: power=%dW, duration=%ds for %s",
-                    power,
-                    duration,
-                    target_label,
-                )
-                _apply_local_mode_state(
-                    device_coordinator,
-                    aggregate_coordinator,
-                    device_identifier,
-                    MODE_PASSIVE,
-                    {"passive_cfg": config["passive_cfg"]},
-                )
-                hass.async_create_task(
-                    _refresh_after_write(device_coordinator, aggregate_coordinator)
-                )
-            else:
-                raise HomeAssistantError(
-                    f"Device rejected passive mode configuration (power={power}W, duration={duration}s)"
-                )
-        except Exception as err:
-            _LOGGER.error("Error setting passive mode: %s", err)
-            raise HomeAssistantError(f"Failed to set passive mode: {err}") from err
 
     hass.services.async_register(
         DOMAIN,

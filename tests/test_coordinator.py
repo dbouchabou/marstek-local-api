@@ -86,7 +86,7 @@ async def test_identity_issue(hass):
     await run(c)
     assert issues.async_get_issue(DOMAIN, "identity_bc2a33601e57") is not None
     api.device = {"device": "VenusE 3.0", "ver": 151, "ble_mac": "bc2a33601e57"}
-    c._store_device_info({}, api.device)
+    c._store_device_info(api.device)
     assert issues.async_get_issue(DOMAIN, "identity_bc2a33601e57") is None
     assert entry.data["devices"][0]["firmware"] == 151 and c.firmware_version == 151
 
