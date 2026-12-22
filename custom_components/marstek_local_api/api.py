@@ -22,7 +22,6 @@ import json
 import logging
 import random
 import socket
-import sys
 import time
 from copy import deepcopy
 from typing import Any

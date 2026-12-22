@@ -1,25 +1,23 @@
 """Config flow for Marstek Local API integration."""
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.components import dhcp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
 from .api import MarstekAPIError, MarstekUDPClient
 from .const import (
     CONF_PORT,
-    DATA_COORDINATOR,
     DEFAULT_MAX_FAILURES,
     DEFAULT_POLL_EM,
     DEFAULT_POLL_MODE,
@@ -246,11 +244,10 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_dhcp(
-        self, discovery_info: dhcp.DhcpServiceInfo
+        self, discovery_info: DhcpServiceInfo
     ) -> FlowResult:
         """Handle DHCP discovery."""
         host = discovery_info.ip
-        mac = discovery_info.macaddress
 
         try:
             info = await validate_input(
