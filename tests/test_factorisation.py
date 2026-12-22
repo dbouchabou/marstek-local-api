@@ -10,6 +10,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api.const import DOMAIN
 from custom_components.marstek_local_api.diagnostics import async_get_config_entry_diagnostics
+import fakes
 from fakes import FakeClient, setup_entry
 
 SINGLE = {"host": "192.0.2.10", "port": 30000, "wifi_mac": "60cf84000010",
@@ -215,3 +216,20 @@ async def test_failed_platform_setup_leaves_nothing_behind(full_hass, monkeypatc
     assert all(api.disconnected for api in FakeClient.instances)
     assert not hass.data.get(DOMAIN)
     assert not hass.services.has_service(DOMAIN, "set_passive_mode")
+
+
+async def test_one_battery_counters_survive_a_restart(full_hass, monkeypatch):
+    """Energy counters of a one-battery entry never go back after a restart."""
+    hass = full_hass
+    monkeypatch.setattr(co, "STORAGE_SAVE_DELAY", 0)
+    entry = await setup_entry(hass, SINGLE)
+    total = _entity_id(hass, "sensor", "bc2a33000010_total_grid_import")
+    assert hass.states.get(total).state == "2.0"
+    await asyncio.sleep(0.1)  # counters saved (no delay here)
+    await hass.async_block_till_done()
+    # After the restart the battery sends a glitched counter (0 Wh).
+    monkeypatch.setattr(fakes, "ES", {**fakes.ES, "total_grid_input_energy": 0})
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert FakeClient.instances[-1].values["es"]["total_grid_input_energy"] == 0
+    assert hass.states.get(total).state == "2.0"
