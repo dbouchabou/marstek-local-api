@@ -3,7 +3,8 @@ import asyncio
 import json
 
 import pytest
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant import config_entries
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from custom_components.marstek_local_api import coordinator as co
@@ -189,3 +190,28 @@ async def test_no_overlapping_polls_of_one_battery(full_hass):
     gate.set()
     await cycle
     assert api.calls.count("es") == 1
+
+
+async def test_failed_first_refresh_leaves_nothing_behind(full_hass, monkeypatch):
+    hass = full_hass
+
+    async def fail(self):
+        raise ConfigEntryNotReady("first refresh failed")
+
+    monkeypatch.setattr(co.MarstekSystemCoordinator, "async_config_entry_first_refresh", fail)
+    await setup_entry(hass, THREE, state=config_entries.ConfigEntryState.SETUP_RETRY)
+    assert FakeClient.instances and all(api.disconnected for api in FakeClient.instances)
+    assert not hass.data.get(DOMAIN)
+
+
+async def test_failed_platform_setup_leaves_nothing_behind(full_hass, monkeypatch):
+    hass = full_hass
+
+    async def fail(entry, platforms):
+        raise RuntimeError("platform setup failed")
+
+    monkeypatch.setattr(hass.config_entries, "async_forward_entry_setups", fail)
+    await setup_entry(hass, SINGLE, state=config_entries.ConfigEntryState.SETUP_ERROR)
+    assert all(api.disconnected for api in FakeClient.instances)
+    assert not hass.data.get(DOMAIN)
+    assert not hass.services.has_service(DOMAIN, "set_passive_mode")

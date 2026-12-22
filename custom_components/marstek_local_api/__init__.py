@@ -38,19 +38,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> b
         entry.options.get("max_failures", DEFAULT_MAX_FAILURES),
     )
 
-    await coordinator.async_setup()
-    await coordinator.async_config_entry_first_refresh()
+    try:
+        await coordinator.async_setup()
+        await coordinator.async_config_entry_first_refresh()
 
-    entry.runtime_data = MarstekRuntimeData(coordinator=coordinator)
-    # Registry of loaded entries, so that services find their batteries.
-    entries = hass.data.setdefault(DOMAIN, {})
-    entries[entry.entry_id] = entry
-    if len(entries) == 1:
-        await async_setup_services(hass)
+        entry.runtime_data = MarstekRuntimeData(coordinator=coordinator)
+        # Registry of loaded entries, so that services find their batteries.
+        entries = hass.data.setdefault(DOMAIN, {})
+        entries[entry.entry_id] = entry
+        if len(entries) == 1:
+            await async_setup_services(hass)
 
-    # Forward platforms BEFORE registering the update listener, so an options
-    # change cannot race a half-set-up entry.
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        # Forward platforms BEFORE registering the update listener, so an
+        # options change cannot race a half-set-up entry.
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        # No socket nor registered entry left behind by a failed setup.
+        await _async_teardown(hass, entry, coordinator)
+        raise
 
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
@@ -78,12 +83,16 @@ async def async_unload_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> 
     fails, so we don't leak UDP sockets or background tasks.
     """
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    await _async_teardown(hass, entry, entry.runtime_data.coordinator)
+    return unload_ok
 
+
+async def _async_teardown(
+    hass: HomeAssistant, entry: MarstekConfigEntry, coordinator: MarstekSystemCoordinator
+) -> None:
+    """Close the batteries' sockets, forget the entry, drop unused services."""
     entries = loaded_entries(hass)
-    if entries.pop(entry.entry_id, None) is not None:
-        await entry.runtime_data.coordinator.async_close()
-
+    entries.pop(entry.entry_id, None)
+    await coordinator.async_close()
     if not entries:
         await async_unload_services(hass)
-
-    return unload_ok

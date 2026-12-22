@@ -205,7 +205,10 @@ async def run(c):
     return c.data
 
 
-async def setup_entry(hass, data, options=None, unique_id="marstek-test"):
+async def setup_entry(
+    hass, data, options=None, unique_id="marstek-test",
+    state=config_entries.ConfigEntryState.LOADED,
+):
     """Add and set up a Marstek config entry; batteries answer as configured."""
     for device in data.get("devices", [data]):
         FakeClient.answers[device["host"]] = {
@@ -221,5 +224,5 @@ async def setup_entry(hass, data, options=None, unique_id="marstek-test"):
     )
     await hass.config_entries.async_add(entry)
     await hass.async_block_till_done()
-    assert entry.state is config_entries.ConfigEntryState.LOADED
+    assert entry.state is state
     return entry
