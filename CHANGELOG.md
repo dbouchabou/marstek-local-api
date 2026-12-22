@@ -43,7 +43,23 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
 - Diagnostics : cadence réelle mesurée par batterie de début à début des relevés de son horloge ;
   la fraîcheur des valeurs suit la période de chaque batterie.
 - `homeassistant.update_entity` sur une entité de batterie relève cette batterie (disjoncteur respecté,
-  jamais deux relevés simultanés) et ne publie rien si un relevé est déjà en cours.
+  jamais deux relevés simultanés) et ne notifie rien si un relevé est déjà en cours.
+- `request_data_sync` avec `device_id` d'une batterie ne relève que cette batterie (l'appareil
+  « Marstek System » relève toutes les batteries de son entrée). Demandé pendant un relevé, la passe
+  suivante ne relit que ce qui avait été lu avant la demande (`ES.GetMode` jamais lu deux fois).
+- Totaux d'énergie du système : compteurs écrits au déchargement (rechargement, arrêt) en plus de
+  l'écriture différée d'une minute ; après un démarrage, les totaux restent inconnus tant que chaque
+  batterie n'a pas répondu une fois (ou 30 min), pour ne jamais publier un total sauvegardé en retard
+  (coupure brutale) puis le voir « reculer ».
+- Après déchargement, plus aucun relevé, publication, relecture du mode ni sauvegarde (toutes les tâches
+  de fond d'une batterie passent par un seul mécanisme, annulé au déchargement).
+- Entités système : état écrit seulement quand leurs valeurs changent (une commande de mode ne réécrit
+  plus les ~15 capteurs système).
+- Disjoncteur : avec l'abandon rapide, une batterie muette compte un échec par relevé (et non plus un
+  par requête) ; il s'ouvre donc après `max_failures` relevés (6 min par défaut au lieu de quelques
+  secondes). Comme l'essai de reprise a lieu toutes les 60 s et les relevés toutes les 120 s, chaque
+  relevé sert d'essai : une batterie muette coûte une fenêtre `ES.GetStatus` de 6 s (3 trames) par
+  relevé. Seuil inchangé : cette charge est faible et la batterie est revue dès sa première réponse.
 
 ### Modifié (fonction B — réémission rapide)
 - Dans une fenêtre d'attente, la même trame (même identifiant de message) est réémise toutes les 2 s
