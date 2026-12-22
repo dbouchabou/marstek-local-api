@@ -35,7 +35,8 @@ Correction :
   3. si accepté : enregistre la commande (point 7), écrit l'état local du mode via `_store_category("mode", …)`
      en fusionnant avec le mode courant (même logique qu'aujourd'hui dans `_mode_state_from_config` /
      `_apply_local_mode_state`), publie (point 3), puis programme la relecture `async_poll_mode`
-     en tâche de fond (`hass.async_create_task`), sans l'attendre.
+     en tâche de fond (`hass.async_create_task`), sans l'attendre — sauf si le dernier mode LU est déjà le
+     mode commandé (la relecture ne pourrait que le confirmer ; ES.GetMode reste rare pour le firmware 148).
 - Boutons (les 2 classes) et services (`set_manual_schedule`, `set_manual_schedules`, `clear_manual_schedules`,
   `set_passive_mode`) appellent tous `async_set_mode`. Supprimer la boucle `MAX_RETRIES` des boutons
   (et la constante si elle n'est plus utilisée), `_update_cached_mode`, `_update_device_cache`,
@@ -54,7 +55,8 @@ Correction :
 Problème : `tier_last_polled[...] = now` est posé même si la lecture a échoué → CT et mode attendent 10 min
 de plus, Wi-Fi 20 min.
 Correction : supprimer `tier_last_polled`. Une catégorie est due si sa dernière lecture RÉUSSIE
-(`category_last_updated`) date de plus que la période nominale de son palier moins une demi-période de base
+(`category_last_read`, mis à jour par les seules lectures ; l'état local écrit après une commande ne
+compte pas, sinon une commande par minute repousserait indéfiniment ES.GetMode) date de plus que la période nominale de son palier moins une demi-période de base
 (même seuil qu'aujourd'hui dans `_tier_due`), ou si elle n'a jamais été lue, ou après `force_full_poll()`
 (drapeau remis à faux à la fin du relevé suivant). `es` et `battery` restent lus à chaque cycle.
 Catégories : es/battery = rapide ; em/pv/mode = moyen ; device/wifi/ble = lent.
