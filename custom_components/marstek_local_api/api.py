@@ -128,6 +128,9 @@ class MarstekUDPClient:
         self.transport: asyncio.DatagramTransport | None = None
         self.protocol: MarstekProtocol | None = None
         self._connected = False
+        # Set for good by disconnect(): a closed client never reopens a
+        # socket (a reload creates new clients).
+        self._closed = False
         self._command_stats: dict[str, dict[str, Any]] = {}
         self._msg_id_counter = 0
 
@@ -241,6 +244,7 @@ class MarstekUDPClient:
 
     async def connect(self) -> None:
         """Open a fresh ephemeral UDP socket dedicated to this client."""
+        self._raise_if_closed()
         if self._connected and self.transport:
             return
 
@@ -259,6 +263,11 @@ class MarstekUDPClient:
                 local_addr=("0.0.0.0", 0),
                 allow_broadcast=True,
             )
+            if self._closed:  # disconnect() ran while the socket was opening
+                self.transport.close()
+                self.transport = None
+                self.protocol = None
+                self._raise_if_closed()
             self._connected = True
             sock = self.transport.get_extra_info("socket")
             local = sock.getsockname() if sock else "unknown"
@@ -283,8 +292,13 @@ class MarstekUDPClient:
         self.protocol = None
         self._connected = False
 
+    def _raise_if_closed(self) -> None:
+        if self._closed:
+            raise MarstekAPIError(f"UDP client for {self.host or 'broadcast'} is closed")
+
     async def disconnect(self) -> None:
-        """Close this client's UDP socket."""
+        """Close this client's UDP socket for good (no reopening)."""
+        self._closed = True
         if not self._connected:
             return
         if self.transport:
@@ -351,6 +365,9 @@ class MarstekUDPClient:
         battery at a time. Honors ``request_delay`` for inter-command
         pacing. Updates the circuit breaker counters.
         """
+        # Fail fast, without waiting for the lock or opening a socket, once
+        # the entry is unloaded (pending read-back, late poll).
+        self._raise_if_closed()
         if params is None:
             params = {"id": 0}
 

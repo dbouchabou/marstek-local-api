@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from custom_components.marstek_local_api.api import MarstekUDPClient
+from custom_components.marstek_local_api.api import MarstekAPIError, MarstekUDPClient
 
 HOST = "192.0.2.10"  # TEST-NET-1, never reached
 
@@ -131,3 +131,38 @@ async def test_concurrent_commands_after_lost_socket_open_one(endpoints):
     )
     assert results == [{"mode": "Auto"}, {"mode": "Auto"}]
     assert len(endpoints) == 2  # one new socket, not one per command
+
+
+async def test_closed_client_never_reopens(endpoints):
+    client = MarstekUDPClient(None, host=HOST, request_delay=0)
+    await client.send_command("ES.GetMode")
+    await client.disconnect()
+    with pytest.raises(MarstekAPIError, match="closed"):
+        await client.send_command("ES.GetMode")
+    with pytest.raises(MarstekAPIError, match="closed"):
+        await client.connect()
+    assert len(endpoints) == 1 and client.transport is None
+
+
+async def test_command_pending_at_unload_does_not_reopen(endpoints):
+    """A read-back queued behind the lock when the entry is unloaded."""
+    client = MarstekUDPClient(None, host=HOST, request_delay=0)
+    await client.send_command("ES.GetMode")
+    client.protocol.connection_lost(None)  # socket gone, next command would reconnect
+    async with client._command_lock:
+        pending = asyncio.create_task(client.send_command("ES.GetMode"))
+        await asyncio.sleep(0)
+        await client.disconnect()
+    with pytest.raises(MarstekAPIError, match="closed"):
+        await pending
+    assert len(endpoints) == 1
+
+
+async def test_disconnect_while_opening_closes_new_socket(endpoints):
+    client = MarstekUDPClient(None, host=HOST, request_delay=0)
+    opening = asyncio.create_task(client.connect())
+    await asyncio.sleep(0)  # inside create_datagram_endpoint
+    await client.disconnect()
+    with pytest.raises(MarstekAPIError, match="closed"):
+        await opening
+    assert endpoints[0].closed and client.transport is None and not client._connected
