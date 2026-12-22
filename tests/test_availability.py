@@ -44,7 +44,7 @@ async def test_reachable_off_after_missed_polls_then_on_at_first_answer(full_has
     state = _state(hass, *reachable)
     assert state.state == "off"
     assert state.attributes["seconds_since_last_message"] == 360
-    assert state.attributes["circuit_breaker"] == "closed"
+    assert state.attributes["circuit_breaker"] == "open"  # 3 polls without answer
     _silent(api, False)
     await clock.advance(120)
     assert _state(hass, *reachable).state == "on"
@@ -154,3 +154,27 @@ async def test_mode_button_of_an_unreachable_battery_still_sends(full_hass, cloc
             "button", "press", {"entity_id": button.entity_id}, blocking=True
         )
     assert len(api.set_calls) == 2
+
+
+async def test_breaker_open_entities_unavailable_on_time_then_back(full_hass, clock):
+    """Breaker open: polls skipped (nothing sent) but published, so the entities
+    turn unavailable on time; the probe that gets an answer brings them back."""
+    hass = full_hass
+    await setup_entry(hass, ONE)
+    api = FakeClient.instances[0]
+    api.failures_before_unavailable = 1
+    api.probe_interval = 1000
+    soc = ("sensor", "bc2a33000001_battery_soc")
+    _silent(api)
+    await clock.advance(120)  # one poll without answer: breaker open
+    assert api.breaker_state == "open"
+    api.calls.clear()
+    await clock.advance(120)
+    assert api.calls == [] and _state(hass, *soc).state == "26.0"  # 240 s: still reachable
+    await clock.advance(120)
+    assert api.calls == [] and _state(hass, *soc).state == "unavailable"  # 360 s, no request
+    _silent(api, False)
+    await clock.advance(720)  # 1080 s: probe not allowed yet
+    assert api.calls == []
+    await clock.advance(120)  # 1200 s: probe answered, breaker closed
+    assert api.breaker_state == "closed" and _state(hass, *soc).state == "26.0"

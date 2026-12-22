@@ -49,13 +49,16 @@ class FakeApi:
     ``values[name]``: answer of a read (None = no answer, Exception = raised).
     ``gates[name]``: an asyncio.Event the read waits for (simulates latency).
     ``set_result``: True/False answer to ES.SetMode, or an exception to raise.
+
+    Circuit breaker like the real client: it opens after
+    ``failures_before_unavailable`` reads without answer in a row and lets
+    one probe through every ``probe_interval`` seconds (coordinator time,
+    simulated by the ``clock`` fixture). ``is_available = False`` forces it open.
     """
 
     host = "192.168.1.3"
-    is_available = True
-    consecutive_failures = 0
     failures_before_unavailable = 3
-    breaker_state = "closed"
+    probe_interval = 60.0
 
     def __init__(self, es=None, bat=None, device=None, mode=None, em=None):
         self.values: dict[str, Any] = {
@@ -74,6 +77,40 @@ class FakeApi:
         self.set_calls: list[dict] = []
         self.set_result: Any = True
         self._command_stats: dict[str, dict] = {}
+        self.consecutive_failures = 0
+        self._tripped_at: float | None = None
+        self._forced_open = False
+
+    @property
+    def breaker_tripped(self) -> bool:
+        return self._forced_open or self.consecutive_failures >= self.failures_before_unavailable
+
+    @property
+    def is_available(self) -> bool:
+        if self._forced_open:
+            return False
+        if not self.breaker_tripped:
+            return True
+        return co.time.time() - self._tripped_at >= self.probe_interval
+
+    @is_available.setter
+    def is_available(self, available: bool) -> None:
+        self._forced_open = not available
+
+    @property
+    def breaker_state(self) -> str:
+        if not self.breaker_tripped:
+            return "closed"
+        return "half_open" if self.is_available else "open"
+
+    def _answered(self, ok: bool) -> None:
+        if ok:
+            self.consecutive_failures = 0
+            self._tripped_at = None
+            return
+        self.consecutive_failures += 1
+        if self.breaker_tripped:
+            self._tripped_at = co.time.time()
 
     # Statistics: the real client's code.
     _record_command_result = MarstekUDPClient._record_command_result
@@ -112,6 +149,7 @@ class FakeApi:
         if gate is not None:
             await gate.wait()
         value = self.values.get(name)
+        self._answered(value is not None and not isinstance(value, Exception))
         if isinstance(value, Exception):
             raise value
         if value is None:
