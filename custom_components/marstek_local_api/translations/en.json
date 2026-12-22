@@ -1,0 +1,148 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Marstek Local API",
+        "description": "Set up the Marstek Local API integration.",
+        "data": {
+          "host": "Host (IP address)",
+          "port": "UDP port"
+        }
+      },
+      "discovery": {
+        "title": "Marstek device discovery",
+        "description": "Choose a discovered battery, select \"All devices\" to add every battery in one entry, or pick \"Manual IP entry\" if your battery wasn't found.",
+        "data": {
+          "device": "Device"
+        }
+      },
+      "manual": {
+        "title": "Manual configuration",
+        "description": "Enter the IP address and UDP port of your Marstek battery.",
+        "data": {
+          "host": "Host (IP address)",
+          "port": "UDP port"
+        }
+      },
+      "discovery_confirm": {
+        "title": "Confirm Marstek device",
+        "description": "Add {name} to Home Assistant?"
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the battery. Check the IP address, the port, and that the device is reachable on the local network.",
+      "device_not_found": "The selected device could not be found.",
+      "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
+    },
+    "abort": {
+      "already_configured": "This Marstek device is already configured.",
+      "cannot_connect": "Could not connect to the battery.",
+      "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Marstek Local API options",
+        "description": "Choose an action to perform.",
+        "data": {
+          "action": "Action"
+        }
+      },
+      "scan_interval": {
+        "title": "Update interval",
+        "description": "How often (in seconds) Home Assistant polls each battery for high-priority data (ES.GetStatus, Bat.GetStatus). Lower values give fresher data but increase UDP pressure on the battery firmware. Range: 15-900 seconds.",
+        "data": {
+          "scan_interval": "Update interval (seconds)"
+        }
+      },
+      "request_delay": {
+        "title": "Per-device request delay",
+        "description": "Minimum delay (in seconds) between consecutive API commands sent to the same battery. Higher values reduce UDP burst pressure on the firmware, which can help on units whose CT/EM channel is starved by API traffic. Range: 0.0-10.0 seconds.",
+        "data": {
+          "request_delay": "Request delay (seconds)"
+        }
+      },
+      "max_failures": {
+        "title": "Failure threshold (circuit breaker)",
+        "description": "How many consecutive command failures will trip the circuit breaker for a battery. When tripped, the coordinator skips polling cycles for that battery until a future successful command — this avoids amplifying a firmware problem by hammering an unresponsive device. Set to 0 to disable the breaker (legacy behavior). Range: 0-20.",
+        "data": {
+          "max_failures": "Maximum consecutive failures"
+        }
+      },
+      "poll_settings": {
+        "title": "Polling toggles",
+        "description": "Disable polling of specific API calls when their pressure on the firmware outweighs the value of the data.\n\n• ES.GetMode (poll_mode): if you see device resets correlated with mode polling — notably on Venus V148 firmware — turn this OFF. The operating_mode sensor stops refreshing.\n\n• EM.GetStatus (poll_em): if you feed CT data to the battery from an external Shelly Pro 3EM (real or virtual via the marstek_virtual_shelly add-on), polling the battery's relayed EM data is redundant and adds UDP pressure for no gain. Turn this OFF; the ct_phase_*_power and ct_total_power sensors stop refreshing.\n\nThese toggles only affect the medium-priority tier. High-priority polls (ES.GetStatus, Bat.GetStatus) are not configurable.",
+        "data": {
+          "poll_mode": "Poll operating mode (ES.GetMode)",
+          "poll_em": "Poll energy meter (EM.GetStatus)"
+        }
+      },
+      "edit_device_ip": {
+        "title": "Edit device IP / port",
+        "description": "Select which battery you want to modify. The next screen will let you change its IP address and port.",
+        "data": {
+          "device": "Battery"
+        }
+      },
+      "edit_device_ip_form": {
+        "title": "Edit device IP / port",
+        "description": "Editing battery: {device_name}\n\nEnter the new IP address (and optionally the UDP port). Home Assistant will verify connectivity and that the responding device has the same MAC address before saving — this prevents accidentally repointing the entry to a different battery.",
+        "data": {
+          "host": "IP address",
+          "port": "UDP port"
+        }
+      },
+      "rename_device": {
+        "title": "Rename a device",
+        "description": "Choose a battery and enter its new display name. The Home Assistant device and entities are updated automatically.",
+        "data": {
+          "device": "Battery",
+          "name": "New name"
+        }
+      },
+      "remove_device": {
+        "title": "Remove a device",
+        "description": "Pick a battery to remove from this entry. You cannot remove the last remaining device — delete the integration instead.",
+        "data": {
+          "device": "Battery"
+        }
+      },
+      "add_device": {
+        "title": "Add a device",
+        "description": "Choose a newly discovered battery, or pick \"Manual IP entry\" if your battery wasn't auto-discovered.",
+        "data": {
+          "device": "Battery"
+        }
+      },
+      "add_device_manual": {
+        "title": "Add a device (manual)",
+        "description": "Enter the IP address and UDP port of the new battery.",
+        "data": {
+          "host": "IP address",
+          "port": "UDP port"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the battery at this IP. Check the address, the port, and that the device is reachable on the local network.",
+      "device_not_found": "The selected device could not be found.",
+      "host_already_configured": "Another battery in this entry already uses this IP address.",
+      "device_already_configured": "This battery is already configured in this entry.",
+      "mac_mismatch": "The device at this IP responded with a different MAC than expected. To point this entry to a different battery, use \"Remove a device\" then \"Add a device\".",
+      "invalid_name": "The name cannot be empty.",
+      "cannot_remove_last_device": "You cannot remove the last device. Delete the integration entry instead.",
+      "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
+    },
+    "abort": {
+      "device_not_found": "The selected device could not be found.",
+      "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
+    }
+  },
+  "issues": {
+    "identity_mismatch": {
+      "title": "Marstek battery answers with another identity",
+      "description": "The battery reached at {host} answers with MAC {answered}, but the integration stores it as {configured}. Either the battery was replaced, or the router gave this IP address to another battery (data would then be attributed to the wrong battery). Reserve fixed IP addresses for the batteries in your router. If the battery was replaced on purpose, you can ignore this warning."
+    }
+  }
+}
