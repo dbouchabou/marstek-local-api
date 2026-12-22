@@ -21,6 +21,8 @@ import logging
 import time
 from typing import Any, Iterable
 
+from .const import BATTERY_STATE_CHARGING, BATTERY_STATE_DISCHARGING, BATTERY_STATE_IDLE
+
 _LOGGER = logging.getLogger(__name__)
 
 # Physical bounds (generous: they only have to catch firmware glitches).
@@ -130,15 +132,25 @@ def derive_battery_power(es: dict[str, Any]) -> float | None:
     return -(ongrid + offgrid)
 
 
+def available_capacity_wh(soc: Any, rated_capacity: Any) -> float | None:
+    """Energy a battery can still store (Wh): the empty share of its rated capacity."""
+    if soc is None or rated_capacity is None:
+        return None
+    try:
+        return (100 - float(soc)) * float(rated_capacity) / 100
+    except (TypeError, ValueError):
+        return None
+
+
 def battery_state(power: float | None) -> str | None:
     """Return charging / discharging / idle for a battery power (W)."""
     if power is None:
         return None
     if power > IDLE_DEADBAND_W:
-        return "charging"
+        return BATTERY_STATE_CHARGING
     if power < -IDLE_DEADBAND_W:
-        return "discharging"
-    return "idle"
+        return BATTERY_STATE_DISCHARGING
+    return BATTERY_STATE_IDLE
 
 
 class PayloadSanitizer:
@@ -298,8 +310,10 @@ class SystemCounters:
 
     A device that stops answering adds nothing; a device whose counter was
     accepted as reset contributes its new value (energy since the reset).
-    The total is unknown until every expected device has reported once,
-    unless a persisted state exists or ``grace`` seconds have elapsed.
+    The total is unknown until every expected device has reported once
+    since start, or ``grace`` seconds have elapsed: a persisted total may be
+    older than the last one shown (abrupt stop), and showing it before the
+    devices' growth is added would make it go back.
     """
 
     def __init__(self, expected: Iterable[str], grace: float = 1800.0) -> None:
@@ -309,6 +323,7 @@ class SystemCounters:
         self._started = time.time()
         self.totals: dict[str, float] = {}
         self.last: dict[str, dict[str, float]] = {}
+        self.seen: set[str] = set()  # devices that reported since start
 
     def export_state(self) -> dict[str, Any]:
         """Return the totals and per-device last values."""
@@ -331,6 +346,7 @@ class SystemCounters:
         """Add the growth of one device counter to the system total."""
         if value is None:
             return
+        self.seen.add(device)
         per_device = self.last.setdefault(field, {})
         previous = per_device.get(device)
         if previous is None:
@@ -352,10 +368,15 @@ class SystemCounters:
 
     def total(self, field: str) -> float | None:
         """Return the system total of a counter, None while unknown."""
+        if not (self.expected <= self.seen or self._grace_over()):
+            return None
         return self.totals.get(field)
+
+    def _grace_over(self) -> bool:
+        return time.time() - self._started >= self.grace
 
     def _initialisation_done(self, field: str) -> bool:
         reported = set(self.last.get(field, {}))
         if self.expected <= reported:
             return True
-        return bool(reported) and time.time() - self._started >= self.grace
+        return bool(reported) and self._grace_over()

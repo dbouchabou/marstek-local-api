@@ -28,7 +28,6 @@ from typing import Any
 
 from .compatibility import get_base_model
 
-_MODES = ("Auto", "AI", "Manual", "Passive")
 
 # Conservative defaults, also used for unknown models: no PV (assuming PV
 # would expose sensors stuck at 0 or unknown forever).
@@ -37,7 +36,6 @@ _DEFAULT_CAPABILITIES: dict[str, Any] = {
     "bat_electrical": False,
     "es": True,
     "em": True,
-    "modes": _MODES,
     "schedule_slots": 10,
     "max_power_w": 2500,  # charge/discharge power limit, watts
 }
@@ -70,11 +68,6 @@ def device_supports(device_model: str, capability: str | None) -> bool:
     if capability is None:
         return True
     return bool(get_capabilities(device_model).get(capability, False))
-
-
-def supported_modes(device_model: str) -> tuple[str, ...]:
-    """Return supported operating modes for this device model."""
-    return tuple(get_capabilities(device_model).get("modes", ()))
 
 
 def schedule_slot_count(device_model: str) -> int:

@@ -9,6 +9,12 @@ from custom_components.marstek_local_api.api import MarstekAPIError, MarstekUDPC
 HOST = "192.0.2.10"  # TEST-NET-1, never reached
 
 
+@pytest.fixture(autouse=True)
+def _simulated_time(vtime):
+    """No real waits: windows, resends and pacing run on simulated time."""
+    return vtime
+
+
 class FakeTransport:
     """Answers every command from ``answer_from`` on the next loop turn."""
 

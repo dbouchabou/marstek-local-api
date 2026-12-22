@@ -2,38 +2,53 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import timedelta
 import logging
-import random
 import time
-from collections.abc import Callable
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.const import CONF_HOST
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import MarstekAPIError, MarstekUDPClient
+from .api import (
+    MarstekAPIError,
+    MarstekClientClosed,
+    MarstekResponseError,
+    MarstekUDPClient,
+)
 from .compatibility import CompatibilityMatrix
 from .const import (
-    COMMAND_TIMEOUT,
+    BATTERY_STATE_CHARGING,
+    BATTERY_STATE_DISCHARGING,
+    BATTERY_STATE_IDLE,
+    CONF_DEVICES,
+    CONF_PORT,
     DEFAULT_MAX_FAILURES,
     DEFAULT_POLL_EM,
     DEFAULT_POLL_MODE,
+    DEFAULT_PORT,
     DEFAULT_REQUEST_DELAY,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     EVENT_MODE_CHANGED,
+    FIRST_POLL_TIMEOUT,
     METHOD_BATTERY_STATUS,
     METHOD_ES_STATUS,
     MODE_AI,
     MODE_AUTO,
     MODE_COMMAND_WINDOW,
+    MODE_EVERY_CYCLE_MIN_FIRMWARE,
     MODE_MANUAL,
     MODE_PASSIVE,
+    MODE_READ_BACK_MIN_DELAY,
     STALENESS_MISSED_POLLS,
     STORAGE_SAVE_DELAY,
     STORAGE_VERSION,
@@ -42,21 +57,17 @@ from .const import (
     UPDATE_INTERVAL_SLOW,
 )
 from .device_capabilities import device_supports
+from .ha_compat import device_by_identifier
 from .sanitize import (
     ES_COUNTERS,
     PayloadSanitizer,
     SystemCounters,
+    available_capacity_wh,
     battery_state,
     derive_battery_power,
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Staggering: spread the start of each device's polling cycle so multiple
-# batteries do not all hammer their respective UDP stacks at the same instant
-# (which can starve concurrent channels like CT/EM on the firmware side).
-STAGGER_MIN_STEP = 0.5
-STAGGER_MAX_STEP = 3.0
 
 # Polling tiers, in multiples of the scan interval. Scheduling is time based,
 # so an out-of-cycle refresh (button, service) never shifts the tiers.
@@ -78,12 +89,58 @@ CATEGORY_TIERS: dict[str, str] = {
     "wifi": TIER_SLOW,
     "ble": TIER_SLOW,
 }
-STATIC_CATEGORIES = frozenset({"device", "wifi", "ble", "_diagnostic", "aggregates"})
+STATIC_CATEGORIES = frozenset({"device", "wifi", "ble", "_diagnostic"})
 
 
-def device_key(device: dict[str, Any]) -> str | None:
+def device_key(device: Mapping[str, Any]) -> str | None:
     """Return the identifier under which a configured device is stored."""
     return device.get("ble_mac") or device.get("wifi_mac")
+
+
+@dataclass(frozen=True, kw_only=True)
+class BatteryConfig:
+    """One battery of a config entry, as configured (entry data).
+
+    ``key``: Bluetooth MAC, else Wi-Fi MAC: prefix of the entity unique_id
+    and identifier of the Home Assistant device. ``device_name``: name of
+    that device ("Marstek <model>" for a one-battery entry, followed by the
+    last 4 MAC digits in a multi-battery entry).
+    """
+
+    key: str | None
+    host: str
+    port: int
+    model: str | None
+    firmware: int | None
+    device_name: str
+
+    @classmethod
+    def from_entry_device(cls, device: Mapping[str, Any], *, in_list: bool) -> BatteryConfig:
+        """Battery of a multi-battery list (``in_list``) or of a one-battery entry."""
+        key = device_key(device)
+        model = device.get("device")
+        name = f"Marstek {model or 'Device'}"
+        if in_list:
+            name = f"{name} {(key or '').replace(':', '')[-4:]}"
+        return cls(
+            key=key,
+            host=device[CONF_HOST],
+            port=device.get(CONF_PORT, DEFAULT_PORT),
+            model=model,
+            firmware=device.get("firmware"),
+            device_name=name,
+        )
+
+
+def entry_batteries(data: Mapping[str, Any]) -> list[BatteryConfig]:
+    """Batteries of a config entry: its list, or the entry itself as a list of one.
+
+    Nothing is migrated: a one-battery entry keeps its data (``host`` at the
+    top level) and is only seen as a list here, in memory.
+    """
+    if CONF_DEVICES in data:
+        return [BatteryConfig.from_entry_device(d, in_list=True) for d in data[CONF_DEVICES]]
+    return [BatteryConfig.from_entry_device(data, in_list=False)]
 
 
 def _clean_mac(mac: str | None) -> str:
@@ -111,12 +168,14 @@ def mode_state_from_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 class _KeepPollSchedule:
-    """Publish data without postponing the next scheduled poll.
+    """Publish data without touching any refresh schedule or pending request.
 
-    DataUpdateCoordinator.async_set_updated_data restarts the refresh timer.
-    Mode changes (buttons, services, automations calling them every minute)
-    publish cached data; with the stock behaviour the batteries were then
-    never polled again.
+    DataUpdateCoordinator.async_set_updated_data restarts the refresh timer
+    and cancels a pending refresh request. Mode changes (buttons, services,
+    automations calling them every minute) publish cached data: with the
+    stock behaviour the batteries were once never polled again. Polls now
+    follow each battery's own fixed-rate clock, which publications never
+    move; this keeps pending update_entity requests too.
     """
 
     def async_set_updated_data(self, data: dict[str, Any]) -> None:
@@ -126,101 +185,170 @@ class _KeepPollSchedule:
         self.async_update_listeners()
 
 
-class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
-    """Class to manage fetching data from multiple Marstek devices."""
+@dataclass(kw_only=True)
+class MarstekRuntimeData:
+    """What a loaded config entry keeps (``entry.runtime_data``).
+
+    ``skip_reload``: the next entry update was made by the integration
+    itself (new firmware version stored), see async_reload_entry.
+    """
+
+    coordinator: MarstekSystemCoordinator
+    skip_reload: bool = False
+
+
+type MarstekConfigEntry = ConfigEntry[MarstekRuntimeData]
+
+
+def loaded_entries(hass: HomeAssistant) -> dict[str, MarstekConfigEntry]:
+    """Config entries whose setup is complete, by entry id (used by services)."""
+    return hass.data.get(DOMAIN, {})
+
+
+class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
+    """The batteries of one config entry, and the system values.
+
+    One coordinator type whatever the number of batteries: a one-battery
+    entry is a list of one. The "Marstek System" device and its aggregate
+    entities only exist for multi-battery entries (``has_system_device``).
+    It polls nothing and has no timer: each battery polls on its own clock
+    and the system recomputes its aggregates at each battery publication,
+    with the latest fresh values of the others.
+    """
 
     def __init__(
         self,
         hass: HomeAssistant,
-        devices: list[dict[str, Any]],
+        config_entry: ConfigEntry,
         scan_interval: int = DEFAULT_SCAN_INTERVAL,
-        config_entry: ConfigEntry | None = None,
     ) -> None:
-        """Initialize the multi-device coordinator."""
-        self.devices = devices
-        self.device_coordinators: dict[str, MarstekDataUpdateCoordinator] = {}
+        """Initialize the system coordinator."""
+        self.batteries = entry_batteries(config_entry.data)
+        self.has_system_device = CONF_DEVICES in config_entry.data
+        self.device_coordinators: dict[str | None, MarstekDataUpdateCoordinator] = {}
         self.update_count = 0
-        self._config_entry = config_entry
-        options = config_entry.options if config_entry else {}
+        options = config_entry.options
         self._request_delay = options.get("request_delay", DEFAULT_REQUEST_DELAY)
         self._max_failures = options.get("max_failures", DEFAULT_MAX_FAILURES)
         self.system_counters = SystemCounters(
-            [key for key in (device_key(d) for d in devices) if key]
+            [battery.key for battery in self.batteries if battery.key]
         )
-        self._store: Store | None = (
-            Store(hass, STORAGE_VERSION, f"{DOMAIN}.{config_entry.entry_id}")
-            if config_entry else None
+        self._store: Store = Store(
+            hass, STORAGE_VERSION, f"{DOMAIN}.{config_entry.entry_id}"
         )
+        self._save_pending = False
+        self._closed = False  # set by async_close: nothing published or saved after
+        self._scan_interval = scan_interval
 
-        super().__init__(
-            hass,
-            _LOGGER,
-            name="Marstek System",
-            update_interval=timedelta(seconds=scan_interval),
-        )
+        super().__init__(hass, _LOGGER, config_entry=config_entry, name="Marstek System")
 
     async def async_setup(self) -> None:
-        """Set up individual device coordinators and restore saved counters."""
-        stored = (await self._store.async_load() if self._store else None) or {}
+        """Set up one coordinator per battery and restore saved counters."""
+        stored = (await self._store.async_load()) or {}
         self.system_counters.load_state(stored.get("system"))
 
-        for device_data in self.devices:
-            mac = device_key(device_data)
-
+        for battery in self.batteries:
             # Each battery gets its own ephemeral UDP socket (see api.py).
             api = MarstekUDPClient(
                 self.hass,
-                host=device_data["host"],
-                remote_port=device_data["port"],
+                host=battery.host,
+                remote_port=battery.port,
                 request_delay=self._request_delay,
                 failures_before_unavailable=self._max_failures,
             )
 
             try:
                 await api.connect()
-            except Exception as err:
-                _LOGGER.error("Failed to connect to device %s: %s", mac, err)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error("Failed to connect to device %s: %s", battery.key, err)
                 continue
 
             coordinator = MarstekDataUpdateCoordinator(
                 self.hass,
                 api,
-                device_name=device_data.get("device", "Marstek Device"),
-                firmware_version=device_data.get("firmware", 0),
-                device_model=device_data.get("device", ""),
-                scan_interval=self.update_interval.total_seconds(),
-                config_entry=self._config_entry,
-                device_mac=mac,
+                battery,
+                scan_interval=self.scan_interval,
+                config_entry=self.config_entry,
             )
-            coordinator.sanitizer.load_state((stored.get("devices") or {}).get(mac))
-            # A battery's own publications (mode change, read-back) go
-            # through the system coordinator, which owns the listeners.
+            coordinator.sanitizer.load_state((stored.get("devices") or {}).get(battery.key))
+            # The system recomputes its aggregates on each battery publication.
             coordinator.set_publisher(self.async_publish)
-            self.device_coordinators[mac] = coordinator
+            self.device_coordinators[battery.key] = coordinator
 
-    def get_device_macs(self) -> list[str]:
-        """Get list of device MACs."""
-        return list(self.device_coordinators.keys())
+        if not self.device_coordinators:
+            raise ConfigEntryNotReady(
+                "Failed to connect to Marstek device(s) at "
+                + ", ".join(battery.host for battery in self.batteries)
+            )
+        # Entities are created at once, before any battery answered.
+        self.data = self._build_data()
 
-    def get_device_data(self, mac: str) -> dict[str, Any]:
-        """Get data for a specific device."""
-        if mac in self.device_coordinators:
-            return self.device_coordinators[mac].data or {}
-        return {}
+    @callback
+    def async_start(self) -> None:
+        """Start every battery's clock; nothing waits for a battery."""
+        for coordinator in self.device_coordinators.values():
+            coordinator.async_start()
 
-    def any_device_supports(self, capability: str) -> bool:
-        """Return True if at least one configured device has the capability."""
+    async def async_sync(self) -> None:
+        """Full poll of every battery now, each on its own (request_data_sync)."""
+        await asyncio.gather(
+            *(coordinator.async_sync() for coordinator in self.device_coordinators.values())
+        )
+
+    async def async_close(self) -> None:
+        """Stop every coordinator, save the counters, close every socket.
+
+        Order matters: stop polling (clock and running polls) first, then
+        write the counters now (a delayed write may be up to a minute late:
+        the totals shown after a reload would go back), then close.
+        """
+        for coordinator in self.device_coordinators.values():
+            try:
+                await coordinator.async_stop()
+                await coordinator.async_shutdown()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Error shutting down device coordinator: %s", err)
+            try:
+                await coordinator.api.disconnect()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("Error disconnecting device API: %s", err)
+        self._closed = True
+        try:
+            await self._store.async_save(self._data_to_save())
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Error saving energy counters: %s", err)
+        try:
+            await self.async_shutdown()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Error shutting down system coordinator: %s", err)
+
+    @property
+    def scan_interval(self) -> float:
+        """Nominal seconds between two polls of a battery."""
+        return self._scan_interval
+
+    @property
+    def is_reachable(self) -> bool:
+        """At least one battery reachable (as in the published aggregates)."""
+        aggregates = (self.data or {}).get("aggregates") or {}
+        return aggregates.get("reachable_devices", 0) > 0
+
+    @property
+    def answered_since_start(self) -> bool:
+        """At least one battery answered since the entry was loaded."""
+        return any(c.answered_since_start for c in self.device_coordinators.values())
+
+    @property
+    def system_unique_id(self) -> str:
+        """Prefix of the system entities' unique_id (sorted battery keys)."""
+        return "_".join(sorted(str(key) for key in self.device_coordinators))
+
+    def any_device_supports(self, capability: str | None) -> bool:
+        """Return True if at least one battery has the capability."""
         return any(
             device_supports(coordinator.device_model, capability)
             for coordinator in self.device_coordinators.values()
         )
-
-    def _compute_stagger_step(self) -> float:
-        """Spread N devices over roughly scan_interval / 5, within bounds."""
-        n = max(1, len(self.device_coordinators))
-        scan = self.update_interval.total_seconds() if self.update_interval else DEFAULT_SCAN_INTERVAL
-        raw = scan / (n * 5)
-        return max(STAGGER_MIN_STEP, min(STAGGER_MAX_STEP, raw))
 
     def _calculate_aggregates(self) -> dict[str, Any]:
         """Calculate aggregate values across all devices.
@@ -275,7 +403,7 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if fresh_rated > 0:
             aggregates["average_soc"] = sum(soc * r for soc, r, _ in weighted) / fresh_rated
             aggregates["total_available_capacity"] = sum(
-                (100 - soc) * r / 100 for soc, r, _ in weighted
+                available_capacity_wh(soc, r) for soc, r, _ in weighted
             )
         else:
             aggregates["average_soc"] = None
@@ -283,6 +411,10 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         remaining = [rem for _, _, rem in weighted if rem is not None]
         aggregates["total_remaining_capacity"] = sum(remaining) if remaining else None
         aggregates["fresh_devices"] = len(es_fresh)
+        # System entities are available while one battery is reachable.
+        aggregates["reachable_devices"] = sum(
+            c.is_reachable for c in self.device_coordinators.values()
+        )
         return aggregates
 
     def _build_data(self) -> dict[str, Any]:
@@ -296,69 +428,45 @@ class MarstekMultiDeviceCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         }
 
     def async_publish(self) -> None:
-        """Publish the current device data without polling the batteries.
-
-        No counter save here: a publication (mode change) does not change
-        the counters, and Store.async_delay_save restarts its delay on each
-        call, so a command every minute would postpone the save until stop.
-        Counters are saved after each poll cycle (_async_update_data).
-        """
-        self.async_set_updated_data(self._build_data())
-
-    def _schedule_save(self) -> None:
-        """Persist counters (debounced) so totals survive restarts."""
-        if not self._store:
+        """Recompute and publish the system values (a battery published)."""
+        if self._closed:
             return
-        self._store.async_delay_save(
-            lambda: {
-                "system": self.system_counters.export_state(),
-                "devices": {
-                    mac: coordinator.sanitizer.export_state()
-                    for mac, coordinator in self.device_coordinators.items()
-                },
-            },
-            STORAGE_SAVE_DELAY,
-        )
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        """Update data from all devices with staggered start times."""
-        coordinators_items = list(self.device_coordinators.items())
-        stagger_step = self._compute_stagger_step()
-
-        async def update_device(
-            idx: int,
-            mac: str,
-            coordinator: MarstekDataUpdateCoordinator,
-        ) -> Any:
-            # Respect the circuit breaker: skip a battery that keeps timing
-            # out; the breaker lets one probe through every probe interval.
-            if not coordinator.api.is_available:
-                _LOGGER.debug(
-                    "Skipping update for %s: %d consecutive failures",
-                    mac, coordinator.api.consecutive_failures,
-                )
-                return coordinator.data
-
-            try:
-                offset = idx * stagger_step + random.uniform(0, 0.5)
-                if offset > 0:
-                    await asyncio.sleep(offset)
-                data = await coordinator._async_update_data()
-                coordinator.data = data
-                return data
-            except Exception as err:
-                _LOGGER.error("Error updating device %s: %s", mac, err)
-                return coordinator.data
-
-        await asyncio.gather(
-            *(update_device(idx, mac, coord) for idx, (mac, coord) in enumerate(coordinators_items)),
-            return_exceptions=True,
-        )
-
         self.update_count += 1
         data = self._build_data()
+        if self.data is not None and data["aggregates"] == self.data.get("aggregates"):
+            # Same system values (e.g. a mode command): no state written.
+            # Freshness is part of the aggregates, so a stale battery still
+            # changes them at its next clock publication.
+            self.data = data
+        else:
+            self.async_set_updated_data(data)
         self._schedule_save()
-        return data
+
+    async def _async_update_data(self) -> dict[str, Any]:
+        """Refresh of a system entity (update_entity): recompute, poll nothing."""
+        return self._build_data()
+
+    def _schedule_save(self) -> None:
+        """Persist counters so totals survive restarts.
+
+        At most one write per STORAGE_SAVE_DELAY, never postponed: while a
+        save is pending, publications (three batteries, mode changes) do
+        not call Store.async_delay_save again, which would restart its delay.
+        """
+        if self._save_pending or self._closed:
+            return
+        self._save_pending = True
+        self._store.async_delay_save(self._data_to_save, STORAGE_SAVE_DELAY)
+
+    def _data_to_save(self) -> dict[str, Any]:
+        self._save_pending = False
+        return {
+            "system": self.system_counters.export_state(),
+            "devices": {
+                mac: coordinator.sanitizer.export_state()
+                for mac, coordinator in self.device_coordinators.items()
+            },
+        }
 
 
 def _combined_state(states: list[str | None]) -> str | None:
@@ -366,15 +474,15 @@ def _combined_state(states: list[str | None]) -> str | None:
     states = [s for s in states if s is not None]
     if not states:
         return None
-    charging = states.count("charging")
-    discharging = states.count("discharging")
+    charging = states.count(BATTERY_STATE_CHARGING)
+    discharging = states.count(BATTERY_STATE_DISCHARGING)
     if charging and discharging:
         return "conflicting"
     if charging:
-        return "charging" if charging == len(states) else "partly_charging"
+        return BATTERY_STATE_CHARGING if charging == len(states) else "partly_charging"
     if discharging:
-        return "discharging" if discharging == len(states) else "partly_discharging"
-    return "idle"
+        return BATTERY_STATE_DISCHARGING if discharging == len(states) else "partly_discharging"
+    return BATTERY_STATE_IDLE
 
 
 class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
@@ -384,34 +492,49 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self,
         hass: HomeAssistant,
         api: MarstekUDPClient,
-        device_name: str,
-        firmware_version: int,
-        device_model: str,
-        scan_interval: int = DEFAULT_SCAN_INTERVAL,
+        battery: BatteryConfig,
+        scan_interval: float = DEFAULT_SCAN_INTERVAL,
         config_entry: ConfigEntry | None = None,
-        device_mac: str | None = None,
     ) -> None:
-        """Initialize the coordinator."""
+        """Initialize the coordinator.
+
+        Its own fixed-rate clock (async_start) polls the battery every
+        ``scan_interval`` seconds, start to start; DataUpdateCoordinator's
+        timer (end + interval) is not used (``update_interval`` None).
+        """
         self.api = api
-        self.firmware_version = firmware_version
-        self.device_model = device_model
+        # ES.SetMode answered after it failed: the mode may have changed.
+        api.on_late_set_mode = self._on_late_set_mode
+        self.battery = battery
+        self.firmware_version = battery.firmware or 0
+        self.device_model = battery.model or ""
+        self._scan_interval = scan_interval
         self.last_message_timestamp: float | None = None
         self.update_count = 0
         self._last_update_start: float | None = None
         self._actual_interval: float | None = None
-        self._config_entry = config_entry
-        self._device_mac = device_mac
         self._identity_reported: str | None = None
-        self.sanitizer = PayloadSanitizer(f"Marstek {device_name} {device_mac or ''}".strip())
+        name = battery.device_name
+        self.sanitizer = PayloadSanitizer(f"{name} {battery.key or ''}".strip())
         self._publisher: Callable[[], None] | None = None
         self._last_command: dict[str, Any] | None = None
+        self._mode_unconfirmed = False  # accepted command not yet read back
         self._last_read_mode: str | None = None
         # Last cache write of each category (display freshness), and last
         # successful read from the battery (polling schedule): an accepted
         # mode command updates the first only.
         self.category_last_updated: dict[str, float] = {}
         self.category_last_read: dict[str, float] = {}
-        self._force_full_poll = False
+        # Time of a pending sync request: every category not read since then
+        # is due (in the running poll and the next one).
+        self._force_since: float | None = None
+        self._poll_lock = asyncio.Lock()
+        self._last_scheduled_start: float | None = None
+        self._unsub_clock: CALLBACK_TYPE | None = None
+        self._stopped = False  # set by async_stop: no poll, task or publication after
+        self._next_poll_at: float | None = None  # next due time of the clock
+        self._clock_started_at: float | None = None
+        self._tasks: set[asyncio.Task] = set()
         self._category_users: dict[str, int] = {}
 
         options = config_entry.options if config_entry is not None else {}
@@ -421,53 +544,115 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         _LOGGER.info(
             "Coordinator init for %s (mac=%s): "
             "poll_mode=%s, poll_em=%s, device_model=%r, firmware=%s",
-            device_name, device_mac or "single-device",
-            self.poll_mode, self.poll_em, device_model, firmware_version,
+            name, battery.key,
+            self.poll_mode, self.poll_em, self.device_model, self.firmware_version,
         )
 
         self.compatibility = CompatibilityMatrix(
-            device_model=device_model,
-            firmware_version=firmware_version,
+            device_model=self.device_model,
+            firmware_version=self.firmware_version,
         )
 
+        # always_update False: publications go through _publish only (a
+        # refresh returns the same cache object, so it notifies nothing).
         super().__init__(
-            hass,
-            _LOGGER,
-            name=f"Marstek {device_name}",
-            update_interval=timedelta(seconds=scan_interval),
+            hass, _LOGGER, config_entry=config_entry, name=name, always_update=False,
         )
 
     # ---- timing ------------------------------------------------------------
 
     @property
-    def _interval(self) -> float:
-        return self.update_interval.total_seconds() if self.update_interval else DEFAULT_SCAN_INTERVAL
+    def scan_interval(self) -> float:
+        """Nominal seconds between two polls."""
+        return self._scan_interval
+
+    @property
+    def actual_interval(self) -> float | None:
+        """Measured seconds between two polls (moving average), None at first."""
+        return self._actual_interval
+
+    @property
+    def last_update_start(self) -> float | None:
+        """Time (epoch) the last poll started."""
+        return self._last_update_start
+
+    @property
+    def poll_period(self) -> float:
+        """Period of this battery's polls, for freshness and reachability.
+
+        The clock runs at a fixed rate, so it is scan_interval. The measured
+        cadence (actual_interval) is for the diagnostics only: after an
+        outage (polls skipped, breaker open) it is inflated for a long time
+        and would delay the detection of the next outage.
+        """
+        return self.scan_interval
 
     def _tier_period(self, tier: str) -> float:
         """Effective period of a tier, using the measured cycle length."""
-        cycle = max(self._interval, self._actual_interval or 0.0)
-        return TIER_MULTIPLIERS[tier] * cycle
+        return TIER_MULTIPLIERS[tier] * self.poll_period
+
+    @staticmethod
+    def _horizon(period: float) -> float:
+        """Age at which a value is stale: STALENESS_MISSED_POLLS + 0.5 periods."""
+        return (STALENESS_MISSED_POLLS + 0.5) * period
+
+    def _recent(self, stamp: float | None, period: float) -> bool:
+        """True while ``stamp`` is younger than the staleness horizon of ``period``."""
+        if stamp is None:
+            return False
+        return time.time() - stamp < self._horizon(period)
 
     def _category_due(self, category: str, now: float) -> bool:
-        """True when the last successful read of a category is too old.
+        """True when a category must be read in this poll.
 
-        A failed read leaves the category due, so it is retried at the
-        next cycle instead of one full tier period later. Only reads count:
-        the local state written after an accepted mode command must not
-        postpone ES.GetMode, or a controller commanding every minute would
-        hide a battery leaving the commanded mode by itself.
+        Every category not read since a pending sync request is due. The
+        mode is due at every poll from firmware MODE_EVERY_CYCLE_MIN_FIRMWARE
+        on (mode_every_cycle). Otherwise a category is due when its last
+        successful read is older than its tier period: a failed read leaves
+        it due, so it is retried at the next poll. Only reads count: the
+        local state written after an accepted mode command must not postpone
+        ES.GetMode, or a controller commanding every minute would hide a
+        battery leaving the commanded mode by itself.
         """
-        if self._force_full_poll:
+        if self._force_since is not None and (
+            self.category_last_read.get(category, float("-inf")) <= self._force_since
+        ):
+            return True
+        if category == "mode" and self.mode_every_cycle:
             return True
         last = self.category_last_read.get(category)
         if last is None:
             return True
-        nominal = TIER_MULTIPLIERS[CATEGORY_TIERS[category]] * self._interval
-        return now - last >= nominal - self._interval / 2
+        nominal = TIER_MULTIPLIERS[CATEGORY_TIERS[category]] * self.scan_interval
+        return now - last >= nominal - self.scan_interval / 2
+
+    @property
+    def mode_every_cycle(self) -> bool:
+        """ES.GetMode read at every poll: firmware known now (entry, then GetDevice).
+
+        The poll_mode option disables the mode read altogether.
+        """
+        try:
+            firmware = int(self.firmware_version)
+        except (TypeError, ValueError):
+            return False
+        return self.poll_mode and firmware >= MODE_EVERY_CYCLE_MIN_FIRMWARE
+
+    def seconds_to_next_poll(self) -> float | None:
+        """Seconds until the next due time of this battery's clock (None: no clock)."""
+        if self._next_poll_at is None:
+            return None
+        return self._next_poll_at - time.time()
 
     def force_full_poll(self) -> None:
-        """Make every category due at the next refresh (explicit sync request)."""
-        self._force_full_poll = True
+        """Sync request: every category not read since now is due.
+
+        A poll running at that moment reads what it has not read yet; the
+        next one reads the rest (only es/battery, read before the request),
+        so nothing is read twice (ES.GetMode stays rare on firmware 148).
+        """
+        if self._force_since is None:
+            self._force_since = time.time()
 
     # ---- category users --------------------------------------------------
 
@@ -491,11 +676,38 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """True while a category missed fewer than STALENESS_MISSED_POLLS polls."""
         if category in STATIC_CATEGORIES:
             return True
-        last_update = self.category_last_updated.get(category)
-        if last_update is None:
-            return False
-        period = self._tier_period(CATEGORY_TIERS.get(category, TIER_FAST))
-        return time.time() - last_update < (STALENESS_MISSED_POLLS + 0.5) * period
+        return self._recent(
+            self.category_last_updated.get(category),
+            self._tier_period(CATEGORY_TIERS.get(category, TIER_FAST)),
+        )
+
+    @property
+    def is_reachable(self) -> bool:
+        """Last successful answer younger than STALENESS_MISSED_POLLS + 0.5 polls."""
+        return self._recent(self.last_message_timestamp, self.poll_period)
+
+    @property
+    def reachable_state(self) -> bool | None:
+        """Value of the "Reachable" sensor: None (unknown) at start.
+
+        Unknown until the battery answered once since the clock started, or
+        until it is late by the reachability threshold: a restart must not
+        show "not reachable" for the few seconds before the first answer.
+        """
+        if self.answered_since_start:
+            return self.is_reachable
+        if self._clock_started_at is None or self._recent(self._clock_started_at, self.poll_period):
+            return None
+        return False
+
+    @property
+    def answered_since_start(self) -> bool:
+        """The battery answered at least once since the entry was loaded."""
+        return self.last_message_timestamp is not None
+
+    def _answered(self) -> None:
+        """The battery answered (a read or a command): it is reachable."""
+        self.last_message_timestamp = time.time()
 
     def seconds_since_last_message(self) -> int | None:
         """Seconds since the last successful answer of this battery."""
@@ -507,22 +719,18 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     @property
     def device_id(self) -> str | None:
-        """MAC identifying this battery (multi-device key or single entry)."""
-        if self._device_mac:
-            return self._device_mac
-        if self._config_entry:
-            return self._config_entry.data.get("ble_mac") or self._config_entry.data.get("wifi_mac")
-        return None
+        """MAC identifying this battery (entity unique_id prefix, device identifier)."""
+        return self.battery.key
 
     def _check_identity(self, device_info: dict) -> None:
         """Raise a repair issue if the battery at this IP is another one."""
-        if not self._device_mac or not self._config_entry:
+        if not self.device_id:
             return
-        answered = device_info.get("ble_mac") or device_info.get("wifi_mac")
+        answered = device_key(device_info)
         if not answered:
             return
-        issue_id = f"identity_{_clean_mac(self._device_mac)}"
-        if _clean_mac(answered) == _clean_mac(self._device_mac):
+        issue_id = f"identity_{_clean_mac(self.device_id)}"
+        if _clean_mac(answered) == _clean_mac(self.device_id):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
             self._identity_reported = None
             return
@@ -532,7 +740,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         _LOGGER.warning(
             "Battery at %s answers with MAC %s instead of the configured %s "
             "(replaced battery or IP address reassigned)",
-            self.api.host, answered, self._device_mac,
+            self.api.host, answered, self.device_id,
         )
         ir.async_create_issue(
             self.hass,
@@ -543,7 +751,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             translation_key="identity_mismatch",
             translation_placeholders={
                 "host": str(self.api.host),
-                "configured": str(self._device_mac),
+                "configured": str(self.device_id),
                 "answered": str(answered),
             },
         )
@@ -573,35 +781,41 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         device_id = self.device_id
         if device_id:
             registry = dr.async_get(self.hass)
-            device = registry.async_get_device(identifiers={(DOMAIN, device_id)})
+            device = device_by_identifier(
+                registry, device_id, self.config_entry.entry_id if self.config_entry else None,
+            )
             if device:
                 registry.async_update_device(
                     device.id, sw_version=str(self.firmware_version), model=self.device_model,
                 )
 
-        if not self._config_entry:
+        if not self.config_entry:
             return
-        new_data = dict(self._config_entry.data)
-        if "devices" in new_data and self._device_mac:
+        new_data = dict(self.config_entry.data)
+        if CONF_DEVICES in new_data:
             devices = []
-            for device in new_data["devices"]:
-                if device_key(device) == self._device_mac:
+            for device in new_data[CONF_DEVICES]:
+                if device_key(device) == self.device_id:
                     device = {**device, "firmware": self.firmware_version, "device": self.device_model}
                 devices.append(device)
-            new_data["devices"] = devices
+            new_data[CONF_DEVICES] = devices
         else:
             new_data["firmware"] = self.firmware_version
             new_data["device"] = self.device_model
         # Storing the new version must not reload the entry (that made every
         # Marstek entity unavailable); see async_reload_entry in __init__.py.
-        entry_data = self.hass.data.get(DOMAIN, {}).get(self._config_entry.entry_id)
-        if entry_data is not None:
-            entry_data["skip_reload"] = True
-        updated = self.hass.config_entries.async_update_entry(self._config_entry, data=new_data)
-        if not updated and entry_data is not None:
+        # Only a loaded entry has an update listener to consume the flag.
+        loaded = self.config_entry.entry_id in loaded_entries(self.hass)
+        runtime_data: MarstekRuntimeData | None = (
+            self.config_entry.runtime_data if loaded else None
+        )
+        if runtime_data is not None:
+            runtime_data.skip_reload = True
+        updated = self.hass.config_entries.async_update_entry(self.config_entry, data=new_data)
+        if not updated and runtime_data is not None:
             # Nothing changed, so no update listener will consume the flag:
             # left set, it would swallow the next real reload.
-            entry_data.pop("skip_reload", None)
+            runtime_data.skip_reload = False
 
     def _store_device_info(self, device_info: dict) -> None:
         self._store_category("device", device_info)
@@ -648,15 +862,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             self.category_last_read[category] = now
 
     def set_publisher(self, publisher: Callable[[], None] | None) -> None:
-        """Publish through another coordinator (multi-device entries)."""
+        """Also notify another coordinator on each publication (the system)."""
         self._publisher = publisher
 
     def _publish(self) -> None:
-        """Notify listeners of the current cache without polling."""
+        """Notify this battery's entities, then the system, without polling."""
+        if self._stopped:
+            return  # entry unloaded: nothing published any more
+        self.async_set_updated_data(self.data)
         if self._publisher is not None:
             self._publisher()
-        else:
-            self.async_set_updated_data(self.data)
 
     async def _fetch(
         self,
@@ -675,6 +890,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         payload = self._process(category, result)
         if category == "mode":
             self._check_mode_change(payload.get("mode"))
+            self._mode_unconfirmed = False
         self._store_category(category, payload)
         return True
 
@@ -704,7 +920,17 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return
         command = self._last_command
         since = None if command is None else round(time.monotonic() - command["monotonic"], 1)
-        commanded = command is not None and command["mode"] == mode and since < MODE_COMMAND_WINDOW
+        # Commanded: the mode of the last accepted command, seen within the
+        # window, or at the first read since that command (polls abandoned
+        # or a read-back skipped may push that read past the window) as long
+        # as that read is not later than the mode's staleness horizon.
+        commanded = command is not None and command["mode"] == mode and (
+            since < MODE_COMMAND_WINDOW
+            or (
+                self._mode_unconfirmed
+                and since < self._horizon(self._tier_period(CATEGORY_TIERS["mode"]))
+            )
+        )
         passive_expired = (
             command is not None
             and command["mode"] == MODE_PASSIVE
@@ -754,7 +980,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     async def async_poll_mode(self) -> None:
         """Read the operating mode now (after a mode change) and publish it."""
         if await self._fetch("mode", self.api.get_es_mode, {}):
-            self.last_message_timestamp = time.time()
+            self._answered()
             self._publish()
 
     def schedule_mode_read_back(self, commanded_mode: str | None) -> None:
@@ -765,16 +991,29 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         and ES.GetMode must stay rare (resets reported on Venus V148). A
         Passive command repeated every minute then costs no read; the
         periodic poll, scheduled on real reads, still shows a battery that
-        left the mode by itself.
+        left the mode by itself. Never with the poll_mode option off: the
+        mode is then never read.
         """
+        if not self.poll_mode:
+            return
         if commanded_mode is not None and commanded_mode == self._last_read_mode:
             _LOGGER.debug(
                 "%s: no read-back, mode %s already read", self.name, commanded_mode,
             )
             return
-        self.hass.async_create_task(
-            self.async_poll_mode(), f"{self.name} mode read-back"
-        )
+        next_poll = self.seconds_to_next_poll()
+        if self.mode_every_cycle and next_poll is not None and next_poll < MODE_READ_BACK_MIN_DELAY:
+            _LOGGER.debug(
+                "%s: no read-back, the poll in %.0f s reads the mode", self.name, next_poll,
+            )
+            return
+        self._async_spawn(self.async_poll_mode(), "mode read-back")
+
+    def _refused(self, target: Any, mode: str | None, detail: str = "") -> None:
+        """The battery answered but refused the mode: reachable, then raise."""
+        self._answered()
+        self._publish()
+        raise HomeAssistantError(f"Battery {target} refused the change to {mode} mode{detail}")
 
     async def async_set_mode(self, config: dict[str, Any], read_back: bool = True) -> None:
         """Change the operating mode: the single path for buttons and services.
@@ -784,9 +1023,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         missing answer.
         """
         mode = config.get("mode")
-        target = self._device_mac or self.api.host
+        target = self.device_id or self.api.host
         try:
             accepted = await self.api.set_es_mode(config)
+        except MarstekResponseError as err:  # an answer: a refusal
+            self._refused(target, mode, f": {err}")
+        except MarstekClientClosed as err:
+            raise HomeAssistantError(
+                f"{self.name}: the Marstek integration is reloading or stopping, "
+                f"change to {mode} mode not sent or not confirmed"
+            ) from err
         except MarstekAPIError as err:
             raise HomeAssistantError(
                 f"Battery {target} did not answer the change to {mode} mode: {err}"
@@ -796,12 +1042,13 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 f"Battery {target} could not be reached for the change to {mode} mode: {err}"
             ) from err
         if not accepted:
-            raise HomeAssistantError(
-                f"Battery {target} refused the change to {mode} mode"
-            )
+            self._refused(target, mode)
+        # An answer (accepted or refused) shows the battery reachable at once.
+        self._answered()
 
         _LOGGER.info("%s: mode change to %s accepted", self.name, mode)
         self._remember_command(config)
+        self._mode_unconfirmed = True  # until the next read of the mode
         current = (self.data or {}).get("mode") or {}
         # Local state, not a read: it does not postpone the periodic ES.GetMode.
         self._store_category(
@@ -811,7 +1058,139 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if read_back:
             self.schedule_mode_read_back(mode)
 
+    # ---- own clock -------------------------------------------------------
+
+    @callback
+    def _on_late_set_mode(self, config: dict[str, Any], applied: bool) -> None:
+        """ES.SetMode answered after it failed: the battery is reachable.
+
+        Applied: remembered as the last command (the mode read next is
+        commanded), then the mode is read back (not once stopped, nor with
+        poll_mode off). Refused: nothing more.
+        """
+        self._answered()
+        if applied:
+            self._remember_command(config)
+            self._mode_unconfirmed = True
+        self._publish()
+        if not applied or not self.poll_mode:
+            return
+        self._async_spawn(self.async_poll_mode(), "read-back after a late answer")
+
+    @callback
+    def async_start(self) -> None:
+        """Poll now, then every scan_interval seconds measured start to start.
+
+        The first poll runs in the background: setup never waits for a
+        battery, and a silent battery keeps being polled (circuit breaker).
+        """
+        self._clock_started_at = time.time()
+        self._unsub_clock = async_track_time_interval(
+            self.hass,
+            self._async_on_clock,
+            timedelta(seconds=self.scan_interval),
+            name=f"{self.name} poll",
+            cancel_on_shutdown=True,
+        )
+        self._async_on_clock(None)
+
+    @callback
+    def _async_on_clock(self, _now: Any) -> None:
+        """Due time of the clock (or its start): poll, skipped by async_poll if one still runs."""
+        self._next_poll_at = time.time() + self.scan_interval
+        self._async_spawn(self._async_poll_and_publish(scheduled=True), "poll")
+
+    def _async_spawn(self, coro: Any, what: str) -> asyncio.Task | None:
+        """Background task of this battery (poll, sync, read-back).
+
+        The only way this battery starts work in the background: async_stop
+        cancels every such task, and none starts once stopped.
+        """
+        if self._stopped:
+            coro.close()
+            return None
+        task = self.hass.async_create_background_task(coro, f"{self.name} {what}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def async_stop(self) -> None:
+        """Stop the clock and cancel running polls (entry unload)."""
+        self._stopped = True
+        if self._unsub_clock is not None:
+            self._unsub_clock()
+            self._unsub_clock = None
+            self._next_poll_at = None
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def async_sync(self) -> None:
+        """Full poll now (request_data_sync), after a running one; clock unchanged."""
+        self.force_full_poll()
+        task = self._async_spawn(self._async_poll_and_publish(wait=True), "sync")
+        if task is None:
+            return
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not self._stopped:
+                raise  # the caller itself was cancelled
+
+    async def _async_poll_and_publish(self, *, scheduled: bool = False, wait: bool = False) -> None:
+        """Poll, then publish: this battery's entities, then the system.
+
+        The only "poll then publish" path (clock, sync, update_entity).
+        Published when the battery took its turn, even with the breaker
+        open (nothing read, freshness evaluated again); not when the poll
+        did not run (another one running, entry unloaded).
+        """
+        try:
+            ran = await self.async_poll(scheduled=scheduled, wait=wait)
+        except Exception as err:  # noqa: BLE001  first poll without answer
+            _LOGGER.warning("%s: poll failed: %s", self.name, err)
+            ran = True
+        if ran is not None:
+            self._publish()
+
     async def _async_update_data(self) -> dict[str, Any]:
+        """Refresh of this coordinator (update_entity): poll, then publish.
+
+        DataUpdateCoordinator notifies nothing more (always_update False and
+        the same cache object): a refresh skipped because a poll is running
+        publishes nothing.
+        """
+        await self._async_poll_and_publish()
+        return self.data
+
+    async def async_poll(self, *, scheduled: bool = False, wait: bool = False) -> bool | None:
+        """Poll this battery once: the only way its data is read.
+
+        True: polled. False: circuit breaker open, nothing read (it lets one
+        probe through every probe interval). None: not run, because another
+        poll of this battery is running (two polls never overlap; with
+        ``wait`` this one runs after it) or the entry is unloaded.
+        ``scheduled``: due time of the clock (measured cadence). Publishes
+        nothing.
+        """
+        if not self.api.is_available:
+            _LOGGER.debug(
+                "Skipping update for %s: %d consecutive failures",
+                self.device_id, self.api.consecutive_failures,
+            )
+            return False
+        if self._poll_lock.locked() and not wait:
+            _LOGGER.debug(
+                "%s: poll already running, due time or refresh skipped", self.name,
+            )
+            return None
+        async with self._poll_lock:
+            if self._stopped:  # waited for the lock while the entry unloaded
+                return None
+            self.data = await self._poll(scheduled)
+        return True
+
+    async def _poll(self, scheduled: bool = False) -> dict[str, Any]:
         """Fetch data from the API with time-based polling tiers.
 
         Inter-command spacing is handled by MarstekUDPClient's request_delay
@@ -821,14 +1200,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         is_first_update = self.update_count == 0
         try:
             now = time.time()
-            if self._last_update_start is not None:
-                measured = now - self._last_update_start
-                # Ignore out-of-cycle refreshes (buttons, services).
-                if measured >= self._interval * 0.8:
+            if scheduled:
+                # Real cadence, start to start of the clock's polls (a
+                # skipped due time shows); other polls (sync) do not count.
+                if self._last_scheduled_start is not None:
+                    measured = now - self._last_scheduled_start
                     self._actual_interval = (
                         measured if self._actual_interval is None
                         else 0.8 * self._actual_interval + 0.2 * measured
                     )
+                self._last_scheduled_start = now
             self._last_update_start = now
 
             successes = 0
@@ -836,18 +1217,23 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             def kwargs() -> dict[str, Any]:
                 """Short timeout and single attempt until the battery answers once."""
                 if is_first_update and not successes:
-                    return {"timeout": min(5, COMMAND_TIMEOUT), "max_attempts": 1}
+                    return {"timeout": FIRST_POLL_TIMEOUT}  # one window (COMMAND_MAX_ATTEMPTS)
                 return {}
 
             if is_first_update:
                 successes += await self._fetch_device_info(kwargs(), logging.WARNING)
 
-            # Fast tier, every cycle: energy system and battery.
-            successes += await self._fetch("es", self.api.get_es_status, kwargs())
-            successes += await self._fetch("battery", self.api.get_battery_status, kwargs())
+            # Fast tier, every cycle: energy system, then battery. When
+            # ES.GetStatus gets no answer (after its attempts) the battery is
+            # not answering: the rest of this poll is abandoned.
+            es_read = await self._fetch("es", self.api.get_es_status, kwargs())
+            successes += es_read
+            if not es_read:
+                _LOGGER.debug("%s: no ES.GetStatus answer, rest of the poll abandoned", self.name)
+            else:
+                successes += await self._fetch("battery", self.api.get_battery_status, kwargs())
 
-            # Medium tier, each category when due.
-            if successes or not is_first_update:
+                # Medium tier, each category when due.
                 for category, request, enabled in (
                     # EM.GetStatus can be disabled when CT data comes from
                     # elsewhere (poll_em option).
@@ -861,8 +1247,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                     if enabled and self._category_due(category, now):
                         successes += await self._fetch(category, request, kwargs())
 
-            # Slow tier, each category when due; wifi/ble only when used.
-            if successes:
+                # Slow tier, each category when due; wifi/ble only when used.
                 if not is_first_update and self._category_due("device", now):
                     successes += await self._fetch_device_info(kwargs(), logging.DEBUG)
                 for category, request in (
@@ -872,9 +1257,12 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                     if self.is_category_used(category) and self._category_due(category, now):
                         successes += await self._fetch(category, request, kwargs())
 
+            if self._force_since is not None and now >= self._force_since:
+                # This poll started after the sync request: everything was read.
+                self._force_since = None
             self.update_count += 1
             if successes:
-                self.last_message_timestamp = time.time()
+                self._answered()
             elif is_first_update:
                 _LOGGER.warning(
                     "First update did not receive any data from device; "
@@ -882,7 +1270,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 )
 
             diagnostic_data = {
-                "target_interval": self._interval,
+                "target_interval": self.scan_interval,
                 "actual_interval": self._actual_interval,
                 "rejected_values": dict(self.sanitizer.rejected),
                 "counter_resets_accepted": dict(self.sanitizer.resets_accepted),
@@ -902,8 +1290,6 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 raise UpdateFailed(f"Unexpected error: {err}") from err
             _LOGGER.error("Unexpected error during update, keeping old values: %s", err, exc_info=True)
             return self.data if self.data else {}
-        finally:
-            self._force_full_poll = False
 
 
 def _command_diagnostics(prefix: str, stats: dict[str, Any] | None) -> dict[str, Any]:
@@ -922,4 +1308,7 @@ def _command_diagnostics(prefix: str, stats: dict[str, Any] | None) -> dict[str,
         f"{prefix}_request_total": total_attempts,
         f"{prefix}_success_rate": (total_success / total_attempts) * 100 if total_attempts else None,
         f"{prefix}_last_error": stats.get("last_error"),
+        f"{prefix}_resend_total": stats.get("total_resends", 0),
+        f"{prefix}_duplicate_total": stats.get("duplicate_responses", 0),
+        f"{prefix}_late_total": stats.get("late_responses", 0),
     }

@@ -1,6 +1,7 @@
 """Service helpers for the Marstek Local API integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import time
 
@@ -12,7 +13,6 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 
 from .const import (
-    DATA_COORDINATOR,
     DOMAIN,
     MAX_SCHEDULE_SLOTS,
     MODE_MANUAL,
@@ -24,10 +24,19 @@ from .const import (
     SERVICE_SET_PASSIVE_MODE,
     WEEKDAY_MAP,
 )
-from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
+from .coordinator import MarstekConfigEntry, MarstekDataUpdateCoordinator, loaded_entries
 from .device_capabilities import max_power_w, schedule_slot_count
+from .ha_compat import device_config_entry_ids
 
 _LOGGER = logging.getLogger(__name__)
+
+SERVICES = (
+    SERVICE_REQUEST_SYNC,
+    SERVICE_SET_MANUAL_SCHEDULE,
+    SERVICE_SET_MANUAL_SCHEDULES,
+    SERVICE_CLEAR_MANUAL_SCHEDULES,
+    SERVICE_SET_PASSIVE_MODE,
+)
 
 SERVICE_REQUEST_SYNC_SCHEMA = vol.Schema(
     {
@@ -42,37 +51,26 @@ def _days_to_week_set(days: list[str]) -> int:
     return sum(WEEKDAY_MAP[day] for day in days)
 
 
+# One manual schedule slot (single and multi-slot services).
+_SCHEDULE_FIELDS = {
+    vol.Required("time_num"): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_SCHEDULE_SLOTS - 1)),
+    vol.Required("start_time"): cv.time,
+    vol.Required("end_time"): cv.time,
+    vol.Optional("days", default=list(WEEKDAY_MAP.keys())): vol.All(
+        cv.ensure_list, [vol.In(WEEKDAY_MAP.keys())]
+    ),
+    vol.Optional("power", default=0): vol.Coerce(int),  # Negative=charge, positive=discharge, 0=no limit
+    vol.Optional("enabled", default=True): cv.boolean,
+}
+
 SERVICE_SET_MANUAL_SCHEDULE_SCHEMA = vol.Schema(
-    {
-        vol.Required("device_id"): cv.string,
-        vol.Required("time_num"): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_SCHEDULE_SLOTS - 1)),
-        vol.Required("start_time"): cv.time,
-        vol.Required("end_time"): cv.time,
-        vol.Optional("days", default=list(WEEKDAY_MAP.keys())): vol.All(
-            cv.ensure_list, [vol.In(WEEKDAY_MAP.keys())]
-        ),
-        vol.Optional("power", default=0): vol.Coerce(int),  # Negative=charge, positive=discharge, 0=no limit
-        vol.Optional("enabled", default=True): cv.boolean,
-    }
+    {vol.Required("device_id"): cv.string, **_SCHEDULE_FIELDS}
 )
 
 SERVICE_SET_MANUAL_SCHEDULES_SCHEMA = vol.Schema(
     {
         vol.Required("device_id"): cv.string,
-        vol.Required("schedules"): [
-            vol.Schema(
-                {
-                    vol.Required("time_num"): vol.All(vol.Coerce(int), vol.Range(min=0, max=MAX_SCHEDULE_SLOTS - 1)),
-                    vol.Required("start_time"): cv.time,
-                    vol.Required("end_time"): cv.time,
-                    vol.Optional("days", default=list(WEEKDAY_MAP.keys())): vol.All(
-                        cv.ensure_list, [vol.In(WEEKDAY_MAP.keys())]
-                    ),
-                    vol.Optional("power", default=0): vol.Coerce(int),  # Negative=charge, positive=discharge, 0=no limit
-                    vol.Optional("enabled", default=True): cv.boolean,
-                }
-            )
-        ],
+        vol.Required("schedules"): [vol.Schema(_SCHEDULE_FIELDS)],
     }
 )
 
@@ -91,71 +89,64 @@ SERVICE_SET_PASSIVE_MODE_SCHEMA = vol.Schema(
 )
 
 
+def _device_entries(
+    hass: HomeAssistant, device_id: str
+) -> tuple[dr.DeviceEntry, list[MarstekConfigEntry]]:
+    """A Home Assistant device and the loaded Marstek entries it belongs to."""
+    entries = loaded_entries(hass)
+    if not entries:
+        raise HomeAssistantError("Integration has no active entries")
+    device_entry = dr.async_get(hass).async_get(device_id)
+    if not device_entry:
+        raise HomeAssistantError(f"Unknown device_id: {device_id}")
+    entry_ids = device_config_entry_ids(device_entry)
+    if not entry_ids:
+        raise HomeAssistantError(
+            f"Device {device_id} is not associated with any Marstek config entry"
+        )
+    loaded = [entries[e] for e in entry_ids if e in entries]
+    if not loaded:
+        raise HomeAssistantError(
+            f"Device {device_id} is not part of an active Marstek config entry"
+        )
+    return device_entry, loaded
+
+
+def _device_target(
+    hass: HomeAssistant, device_id: str
+) -> tuple[list[MarstekConfigEntry], MarstekDataUpdateCoordinator | None]:
+    """Entries of a device and its battery coordinator (None: the system device).
+
+    The only resolver: one battery or several, an entry is a list of
+    batteries keyed by MAC, the device identifier.
+    """
+    device_entry, entries = _device_entries(hass, device_id)
+    identifier = next(
+        (identifier for domain, identifier in device_entry.identifiers if domain == DOMAIN),
+        None,
+    )
+    if not identifier:
+        raise HomeAssistantError(f"Device {device_id} lacks Marstek identifiers")
+    if identifier.startswith("system_"):
+        return entries, None
+    for entry in entries:
+        for key, coordinator in entry.runtime_data.coordinator.device_coordinators.items():
+            if key is not None and key.lower() == identifier.lower():
+                return entries, coordinator
+    raise HomeAssistantError(f"Could not find device coordinator for device {device_id}")
+
+
 def _resolve_device_coordinator(
     hass: HomeAssistant,
     device_id: str,
 ) -> MarstekDataUpdateCoordinator:
-    """Resolve the battery coordinator of a Home Assistant device."""
-    domain_data = hass.data.get(DOMAIN)
-    if not domain_data:
-        raise HomeAssistantError("Integration has no active entries")
-
-    device_registry = dr.async_get(hass)
-    device_entry = device_registry.async_get(device_id)
-    if not device_entry:
-        raise HomeAssistantError(f"Unknown device_id: {device_id}")
-
-    if not device_entry.config_entries:
+    """Battery coordinator of a Home Assistant device; the system device is refused."""
+    coordinator = _device_target(hass, device_id)[1]
+    if coordinator is None:
         raise HomeAssistantError(
-            f"Device {device_id} is not associated with any Marstek config entry"
+            f"Device {device_id} targets the aggregate system; please choose a specific battery device"
         )
-
-    for entry_id in device_entry.config_entries:
-        entry_payload = domain_data.get(entry_id)
-        if not entry_payload:
-            continue
-
-        coordinator = entry_payload.get(DATA_COORDINATOR)
-        if coordinator is None:
-            continue
-
-        if isinstance(coordinator, MarstekDataUpdateCoordinator):
-            return coordinator
-
-        device_identifier: str | None = None
-        for domain, identifier in device_entry.identifiers:
-            if domain == DOMAIN:
-                device_identifier = identifier
-                break
-
-        if not device_identifier:
-            raise HomeAssistantError(
-                f"Device {device_id} lacks Marstek identifiers"
-            )
-
-        if device_identifier.startswith("system_"):
-            raise HomeAssistantError(
-                f"Device {device_id} targets the aggregate system; please choose a specific battery device"
-            )
-
-        device_coordinator = coordinator.device_coordinators.get(device_identifier)
-        if device_coordinator is None:
-            # Fallback to case-insensitive comparison
-            for mac, candidate in coordinator.device_coordinators.items():
-                if mac.lower() == device_identifier.lower():
-                    device_coordinator = candidate
-                    break
-
-        if device_coordinator is None:
-            raise HomeAssistantError(
-                f"Could not find device coordinator for device {device_id}"
-            )
-
-        return device_coordinator
-
-    raise HomeAssistantError(
-        f"Device {device_id} is not part of an active Marstek config entry"
-    )
+    return coordinator
 
 
 def _manual_config(
@@ -239,53 +230,32 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         return
 
     async def _async_request_sync(call: ServiceCall) -> None:
-        """Trigger an on-demand refresh across configured coordinators."""
+        """Trigger an on-demand full poll of the targeted entries."""
         entry_id: str | None = call.data.get("entry_id")
         device_id: str | None = call.data.get("device_id")
-        domain_data = hass.data.get(DOMAIN)
+        entries = loaded_entries(hass)
 
-        if not domain_data:
+        if not entries:
             _LOGGER.debug("Request sync skipped - integration has no active entries")
             return
 
         if device_id:
-            device_registry = dr.async_get(hass)
-            device_entry = device_registry.async_get(device_id)
-            if not device_entry:
-                raise HomeAssistantError(f"Unknown device_id: {device_id}")
-
-            if not device_entry.config_entries:
-                raise HomeAssistantError(
-                    f"Device {device_id} is not associated with any Marstek config entry"
-                )
-
-            refreshed = False
-            for candidate_entry_id in device_entry.config_entries:
-                entry_payload = domain_data.get(candidate_entry_id)
-                if not entry_payload:
-                    continue
-                await _async_refresh_entry(candidate_entry_id, entry_payload)
-                refreshed = True
-
-            if not refreshed:
-                raise HomeAssistantError(
-                    f"Device {device_id} is not part of an active Marstek config entry"
-                )
-            return
-
-        if entry_id:
-            entry_payload = domain_data.get(entry_id)
-            if not entry_payload:
+            targets, battery = _device_target(hass, device_id)
+            if battery is not None:  # one battery: only that one is polled
+                await battery.async_sync()
+                return
+        elif entry_id:
+            if entry_id not in entries:
                 _LOGGER.warning(
                     "request_data_sync service received unknown entry_id: %s",
                     entry_id,
                 )
                 return
-            await _async_refresh_entry(entry_id, entry_payload)
-            return
+            targets = [entries[entry_id]]
+        else:
+            targets = list(entries.values())
 
-        for current_entry_id, entry_payload in domain_data.items():
-            await _async_refresh_entry(current_entry_id, entry_payload)
+        await asyncio.gather(*(_async_refresh_entry(entry) for entry in targets))
 
     hass.services.async_register(
         DOMAIN,
@@ -358,57 +328,23 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         schema=SERVICE_SET_PASSIVE_MODE_SCHEMA,
     )
 
-    _LOGGER.info("Registered service %s.%s", DOMAIN, SERVICE_REQUEST_SYNC)
-    _LOGGER.info("Registered service %s.%s", DOMAIN, SERVICE_SET_MANUAL_SCHEDULE)
-    _LOGGER.info("Registered service %s.%s", DOMAIN, SERVICE_SET_MANUAL_SCHEDULES)
-    _LOGGER.info("Registered service %s.%s", DOMAIN, SERVICE_CLEAR_MANUAL_SCHEDULES)
-    _LOGGER.info("Registered service %s.%s", DOMAIN, SERVICE_SET_PASSIVE_MODE)
+    for service in SERVICES:
+        _LOGGER.info("Registered service %s.%s", DOMAIN, service)
 
 
 async def async_unload_services(hass: HomeAssistant) -> None:
     """Unregister integration level services."""
-    if hass.services.has_service(DOMAIN, SERVICE_REQUEST_SYNC):
-        hass.services.async_remove(DOMAIN, SERVICE_REQUEST_SYNC)
-        _LOGGER.debug("Unregistered service %s.%s", DOMAIN, SERVICE_REQUEST_SYNC)
-
-    if hass.services.has_service(DOMAIN, SERVICE_SET_MANUAL_SCHEDULE):
-        hass.services.async_remove(DOMAIN, SERVICE_SET_MANUAL_SCHEDULE)
-        _LOGGER.debug("Unregistered service %s.%s", DOMAIN, SERVICE_SET_MANUAL_SCHEDULE)
-
-    if hass.services.has_service(DOMAIN, SERVICE_SET_MANUAL_SCHEDULES):
-        hass.services.async_remove(DOMAIN, SERVICE_SET_MANUAL_SCHEDULES)
-        _LOGGER.debug("Unregistered service %s.%s", DOMAIN, SERVICE_SET_MANUAL_SCHEDULES)
-
-    if hass.services.has_service(DOMAIN, SERVICE_CLEAR_MANUAL_SCHEDULES):
-        hass.services.async_remove(DOMAIN, SERVICE_CLEAR_MANUAL_SCHEDULES)
-        _LOGGER.debug("Unregistered service %s.%s", DOMAIN, SERVICE_CLEAR_MANUAL_SCHEDULES)
-
-    if hass.services.has_service(DOMAIN, SERVICE_SET_PASSIVE_MODE):
-        hass.services.async_remove(DOMAIN, SERVICE_SET_PASSIVE_MODE)
-        _LOGGER.debug("Unregistered service %s.%s", DOMAIN, SERVICE_SET_PASSIVE_MODE)
+    for service in SERVICES:
+        if hass.services.has_service(DOMAIN, service):
+            hass.services.async_remove(DOMAIN, service)
+            _LOGGER.debug("Unregistered service %s.%s", DOMAIN, service)
 
 
-async def _async_refresh_entry(entry_id: str, payload: dict) -> None:
-    """Refresh a single config entry."""
-    coordinator = payload.get(DATA_COORDINATOR)
-    if coordinator is None:
-        _LOGGER.debug("No coordinator stored for entry %s", entry_id)
-        return
+async def _async_refresh_entry(entry: MarstekConfigEntry) -> None:
+    """Full poll of every battery of an entry, now and in parallel.
 
-    if isinstance(coordinator, MarstekMultiDeviceCoordinator):
-        # One full poll of every battery (all tiers), then one publication:
-        # the device coordinators are polled by the multi-device one.
-        _LOGGER.debug("Requesting multi-device sync for entry %s", entry_id)
-        for device_coordinator in coordinator.device_coordinators.values():
-            device_coordinator.force_full_poll()
-        await coordinator.async_request_refresh()
-    elif isinstance(coordinator, MarstekDataUpdateCoordinator):
-        _LOGGER.debug("Requesting single-device sync for entry %s", entry_id)
-        coordinator.force_full_poll()
-        await coordinator.async_request_refresh()
-    else:
-        _LOGGER.debug(
-            "Coordinator type %s not recognised for entry %s",
-            type(coordinator),
-            entry_id,
-        )
+    Each battery publishes as soon as its own poll ends; the fixed-rate
+    clocks are not moved.
+    """
+    _LOGGER.debug("Requesting sync for entry %s", entry.entry_id)
+    await entry.runtime_data.coordinator.async_sync()

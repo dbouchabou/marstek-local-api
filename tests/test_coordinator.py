@@ -6,7 +6,7 @@ from homeassistant.helpers import issue_registry as ir
 from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api.const import DOMAIN
 from custom_components.marstek_local_api.device_capabilities import device_supports
-from fakes import BAT, ES, FakeApi, make, run
+from fakes import BAT, ES, FakeApi, FakeEntry, make, make_system, run
 
 
 def test_capabilities():
@@ -34,7 +34,6 @@ async def test_tiers_are_time_based_and_out_of_cycle_refresh_does_not_shift(hass
     api.calls.clear()
     # 1 min later (out of cycle): only fast tier
     c.category_last_read = {k: v - 60 for k, v in c.category_last_read.items()}
-    c._last_update_start -= 60
     await run(c)
     assert api.calls == ["es", "bat"]
     api.calls.clear()
@@ -45,17 +44,19 @@ async def test_tiers_are_time_based_and_out_of_cycle_refresh_does_not_shift(hass
     assert api.calls == ["es", "bat", "em", "mode"]
 
 
-async def test_staleness_uses_measured_cycle(hass):
+async def test_staleness_uses_scan_interval_not_the_measured_cycle(hass):
+    """Fixed-rate clock: freshness follows scan_interval; the measured cadence
+    (diagnostics) may be inflated after an outage and must not delay it."""
     api = FakeApi(ES, BAT)
     c = make(hass, api)
     await run(c)
-    c._actual_interval = 148
+    c._actual_interval = 480  # e.g. after an outage
     now = time.time()
-    c.category_last_updated["es"] = now - 360   # old rule (3x120) would say stale
+    c.category_last_updated["es"] = now - 290  # 2.5 x 120 s = 300 s
     assert c.is_category_fresh("es")
-    c.category_last_updated["es"] = now - 371
+    c.category_last_updated["es"] = now - 301
     assert not c.is_category_fresh("es")
-    c.category_last_updated["em"] = now - 700   # medium: 2.5 x 740 = 1850 s
+    c.category_last_updated["em"] = now - 1490  # medium: 2.5 x 600 s = 1500 s
     assert c.is_category_fresh("em")
 
 
@@ -72,17 +73,10 @@ async def test_spike_filtered_in_coordinator(hass):
     assert data["_diagnostic"]["rejected_values"]["battery.bat_temp"] == 1
 
 
-class _Entry:
-    def __init__(self, entry_id, data):
-        self.entry_id = entry_id
-        self.options = {}
-        self.data = data
-
-
 async def test_identity_issue(hass):
     api = FakeApi(ES, BAT, device={"device": "VenusE 3.0", "ver": 148, "ble_mac": "9030d61e4dac"})
-    entry = _Entry("e1", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
-    c = co.MarstekDataUpdateCoordinator(hass, api, "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "bc2a33601e57")
+    entry = FakeEntry("e1", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
+    c = make(hass, api, "bc2a33601e57", entry=entry, firmware=148)
     issues = ir.async_get(hass)
     await run(c)
     assert issues.async_get_issue(DOMAIN, "identity_bc2a33601e57") is not None
@@ -93,10 +87,9 @@ async def test_identity_issue(hass):
 
 
 async def test_aggregates_exclude_stale_and_counters_monotonic(hass):
-    m = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": "a"}, {"ble_mac": "b"}], 120, _Entry("e1", {}))
     a = make(hass, FakeApi(ES, BAT), "a")
     b = make(hass, FakeApi({**ES, "ongrid_power": -2489, "total_grid_input_energy": 5000}, BAT), "b")
-    m.device_coordinators = {"a": a, "b": b}
+    m = make_system(hass, a, b)
     for c in (a, b):
         await run(c)
     agg = m._calculate_aggregates()
@@ -104,6 +97,7 @@ async def test_aggregates_exclude_stale_and_counters_monotonic(hass):
     assert agg["total_battery_power"] == -312 + 2489
     assert agg["combined_state"] == "conflicting"
     assert agg["total_rated_capacity"] == 10240
+    assert agg["total_available_capacity"] == 2 * 3788.8  # (100 - 26) % of 5120 Wh each
     # b goes silent: its power is no longer counted, counters keep their total
     b.category_last_updated = {k: v - 3600 for k, v in b.category_last_updated.items()}
     b.data["es"] = {**b.data["es"], "total_grid_input_energy": 0}
@@ -120,22 +114,36 @@ def test_combined_state():
     assert co._combined_state(["charging", "charging"]) == "charging"
 
 
-async def test_publish_keeps_schedule(hass):
-    c = make(hass, FakeApi(ES, BAT))
+async def test_publications_never_move_the_clock(hass, clock):
+    battery = make(hass, FakeApi(ES, BAT))
+    c = make_system(hass, battery)
+    battery.async_start()
+    await hass.async_block_till_done(wait_background_tasks=True)
     notified = []
-    c.async_add_listener(lambda: notified.append(1))
-    scheduled = c._unsub_refresh
-    assert scheduled is not None
-    c.async_set_updated_data({"x": 1})
-    assert c.data == {"x": 1} and notified == [1] and c.last_update_success
-    assert c._unsub_refresh is scheduled  # next poll not postponed
-    c._unschedule_refresh()
+    battery.async_add_listener(lambda: notified.append(1))
+    due = [t["next"] for t in clock.active()]
+    for _ in range(10):  # mode changes every few seconds
+        battery._publish()
+    assert len(notified) == 10 and battery.last_update_success and c.data
+    assert [t["next"] for t in clock.active()] == due  # next poll not postponed
+    await battery.async_stop()
+
+
+async def test_no_end_plus_interval_timer(hass):
+    """DataUpdateCoordinator's timer (end + interval) is used by nobody."""
+    battery = make(hass, FakeApi(ES, BAT))
+    system = make_system(hass, battery)
+    battery.async_add_listener(lambda: None)
+    system.async_add_listener(lambda: None)
+    assert battery.update_interval is None and battery._unsub_refresh is None
+    assert system.update_interval is None and system._unsub_refresh is None
+    assert battery.scan_interval == 120  # tiers still follow the scan interval
 
 
 async def test_identity_warned_once(hass, caplog):
     api = FakeApi(ES, BAT, device={"device": "VenusE 3.0", "ver": 148, "ble_mac": "9030d61e4dac"})
-    entry = _Entry("e2", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
-    c = co.MarstekDataUpdateCoordinator(hass, api, "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "bc2a33601e57")
+    entry = FakeEntry("e2", {"devices": [{"ble_mac": "bc2a33601e57", "device": "VenusE 3.0", "firmware": 148}]})
+    c = make(hass, api, "bc2a33601e57", entry=entry, firmware=148)
     with caplog.at_level(logging.WARNING):
         for _ in range(3):
             c._check_identity(api.device)
@@ -143,29 +151,56 @@ async def test_identity_warned_once(hass, caplog):
 
 
 async def test_skip_reload_cleared_when_entry_unchanged(hass):
-    entry = _Entry("e3", {"devices": [{"ble_mac": "aa", "device": "VenusE 3.0", "firmware": 151}]})
-    hass.data[DOMAIN] = {"e3": {}}
-    c = co.MarstekDataUpdateCoordinator(hass, FakeApi(), "VenusE 3.0", 148, "VenusE 3.0", 120, entry, "aa")
+    entry = FakeEntry("e3", {"devices": [{"ble_mac": "aa", "device": "VenusE 3.0", "firmware": 151}]})
+    c = make(hass, FakeApi(), "aa", entry=entry, firmware=148)
+    entry.runtime_data = co.MarstekRuntimeData(coordinator=None)
+    hass.data[DOMAIN] = {"e3": entry}
     # Version differs from the coordinator, but the entry already holds it.
     c._update_device_version({"device": "VenusE 3.0", "ver": 151})
     assert hass.config_entries.updates == []
-    assert "skip_reload" not in hass.data[DOMAIN]["e3"]
+    assert entry.runtime_data.skip_reload is False
     # A real change keeps the flag for the update listener.
     c._update_device_version({"device": "VenusE 3.0", "ver": 152})
-    assert hass.config_entries.updates and hass.data[DOMAIN]["e3"]["skip_reload"] is True
+    assert hass.config_entries.updates and entry.runtime_data.skip_reload is True
 
 
-async def test_publications_do_not_postpone_counter_save(hass, monkeypatch):
-    monkeypatch.setattr(co, "STAGGER_MIN_STEP", 0)
-    monkeypatch.setattr(co, "STAGGER_MAX_STEP", 0)
-    m = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": "a"}], 120, _Entry("e4", {}))
-    m.device_coordinators = {"a": make(hass, FakeApi(ES, BAT), "a")}
+async def test_one_battery_entry_version_stored_at_top_level(hass):
+    entry = FakeEntry("e5", {"host": "192.0.2.1", "ble_mac": "aa", "device": "VenusE 3.0", "firmware": 151})
+    c = make(hass, FakeApi(), "aa", entry=entry)
+    c._update_device_version({"device": "VenusE 3.0", "ver": 152})
+    assert entry.data == {"host": "192.0.2.1", "ble_mac": "aa", "device": "VenusE 3.0", "firmware": 152}
+
+
+async def test_counter_save_never_postponed_by_publications(hass, monkeypatch):
+    """Three batteries publishing all the time: one save a minute still happens."""
+    batteries = [make(hass, FakeApi(ES, BAT), mac) for mac in ("a", "b", "c")]
+    m = make_system(hass, *batteries, entry_id="e4")
     saves = []
-    monkeypatch.setattr(m._store, "async_delay_save", lambda fn, delay: saves.append(delay))
-    m.data = await m._async_update_data()
-    assert len(saves) == 1  # a poll cycle schedules the save
-    for _ in range(10):  # mode changes every minute
-        m.async_publish()
-    assert len(saves) == 1  # not rescheduled, so not postponed
-    m.data = await m._async_update_data()
-    assert len(saves) == 2
+    monkeypatch.setattr(m._store, "async_delay_save", lambda fn, delay: saves.append((fn, delay)))
+    for _ in range(30):  # polls, mode changes, read-backs of the three
+        for battery in batteries:
+            battery._publish()
+    assert [delay for _fn, delay in saves] == [60]  # scheduled once, not restarted
+    data = saves[0][0]()  # the Store writes after 60 s
+    assert set(data["devices"]) == {"a", "b", "c"}
+    batteries[0]._publish()
+    assert len(saves) == 2  # the next minute's save
+
+
+async def test_system_notified_only_when_its_values_change(hass):
+    battery = make(hass, FakeApi(ES, BAT), "a")
+    system = make_system(hass, battery)
+    await run(battery)
+    notified = []
+    system.async_add_listener(lambda: notified.append(1))
+    battery._publish()
+    battery._publish()  # e.g. mode commands: same aggregates
+    assert notified == []
+    battery.api.values["es"]["ongrid_power"] = 100
+    await run(battery)  # polls and publishes
+    assert notified == [1]
+    # A battery going stale changes the aggregates: entities re-evaluated.
+    battery.category_last_updated = {k: v - 3600 for k, v in battery.category_last_updated.items()}
+    battery._publish()
+    assert notified == [1, 1]
+    assert system.data["aggregates"]["total_grid_power"] is None

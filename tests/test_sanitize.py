@@ -107,6 +107,10 @@ def test_system_counters_persistence_and_grace():
     d = s.SystemCounters(["a", "b"])
     d.load_state(c.export_state())
     d.update("x", "a", 120)
+    # The saved total may lag behind (abrupt stop): unknown until "b" adds
+    # its growth since the save, so it never goes back.
+    assert d.total("x") is None
+    d.update("x", "b", 50)
     assert d.total("x") == 170
     e = s.SystemCounters(["a", "b"], grace=0)
     e._started = time.time() - 10
@@ -120,3 +124,12 @@ def test_unknown_category_and_non_numbers():
     out = p.sanitize("battery", {"soc": "abc", "charg_flag": True}, T0)
     assert "soc" not in out and out["charg_flag"] is True
     assert p.sanitize("battery", {"soc": "42"}, T0)["soc"] == 42.0
+
+
+def test_available_capacity_shared_by_sensor_and_system():
+    from custom_components.marstek_local_api import sensor as se
+
+    assert s.available_capacity_wh(26, 5120) == 3788.8
+    assert s.available_capacity_wh(None, 5120) is None
+    assert s.available_capacity_wh("x", 5120) is None
+    assert se._available_capacity_kwh({"battery": {"soc": 26, "rated_capacity": 5120}}) == 3.7888

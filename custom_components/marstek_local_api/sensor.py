@@ -1,9 +1,7 @@
 """Sensor platform for Marstek Local API."""
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
-import logging
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -12,7 +10,6 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     PERCENTAGE,
     EntityCategory,
@@ -24,48 +21,22 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DATA_COORDINATOR, DOMAIN
-from .coordinator import MarstekDataUpdateCoordinator, MarstekMultiDeviceCoordinator
-from .entity import CategoryUseMixin
-from .device_capabilities import device_supports
-from .sanitize import battery_state
-
-_LOGGER = logging.getLogger(__name__)
-
-
-@dataclass
-class MarstekSensorEntityDescription(SensorEntityDescription):
-    """Describes Marstek sensor entity.
-
-    ``capability``: the entity is only created for models that have it (see
-    device_capabilities.py). ``coordinator_fn``: value computed from the
-    device coordinator itself instead of its data.
-    """
-
-    value_fn: Callable[[dict], Any] | None = None
-    available_fn: Callable[[dict], bool] | None = None
-    category: str | None = None
-    capability: str | None = None
-    coordinator_fn: Callable[[Any], Any] | None = None
+from .coordinator import MarstekConfigEntry
+from .entity import (
+    MarstekBatteryEntity,
+    MarstekEntityDescription,
+    MarstekSystemEntity,
+    battery_entities,
+    system_entities,
+)
+from .sanitize import available_capacity_wh, battery_state
 
 
-def _native_value(
-    description: MarstekSensorEntityDescription,
-    device_coordinator: Any,
-    data: dict,
-) -> Any:
-    """Value of a device sensor, None when its category is stale."""
-    if description.coordinator_fn:
-        return description.coordinator_fn(device_coordinator)
-    if not description.value_fn:
-        return None
-    if description.category and not device_coordinator.is_category_fresh(description.category):
-        return None
-    return description.value_fn(data)
+@dataclass(frozen=True, kw_only=True)
+class MarstekSensorEntityDescription(MarstekEntityDescription, SensorEntityDescription):
+    """Describes a Marstek sensor."""
 
 
 def _wh_to_kwh(value: float | int | None) -> float | None:
@@ -79,16 +50,9 @@ def _wh_to_kwh(value: float | int | None) -> float | None:
 
 
 def _available_capacity_kwh(data: dict) -> float | None:
-    """Calculate remaining capacity in kilowatt-hours."""
+    """Energy the battery can still store, in kilowatt-hours."""
     battery = data.get("battery", {})
-    soc = battery.get("soc")
-    rated = battery.get("rated_capacity")
-    if soc is None or rated is None:
-        return None
-    try:
-        return _wh_to_kwh((100 - float(soc)) * float(rated) / 100)
-    except (TypeError, ValueError):
-        return None
+    return _wh_to_kwh(available_capacity_wh(battery.get("soc"), battery.get("rated_capacity")))
 
 
 SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
@@ -402,6 +366,7 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         coordinator_fn=lambda coordinator: coordinator.seconds_since_last_message(),
         category="_diagnostic",
+        always_available=True,
     ),
     # Operating mode
     MarstekSensorEntityDescription(
@@ -458,7 +423,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_battery_power"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_power_in",
@@ -467,7 +431,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_power_in"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_power_out",
@@ -476,7 +439,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_power_out"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_rated_capacity",
@@ -484,7 +446,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_rated_capacity")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_remaining_capacity",
@@ -493,7 +454,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_remaining_capacity")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_available_capacity",
@@ -502,7 +462,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_available_capacity")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_average_soc",
@@ -511,13 +470,11 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("average_soc"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_combined_state",
         name="Combined state",
         value_fn=lambda data: data.get("aggregates", {}).get("combined_state"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_solar_power",
@@ -526,7 +483,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_solar_power"),
-        category="aggregates",
         capability="pv",
     ),
     MarstekSensorEntityDescription(
@@ -536,7 +492,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_pv_energy")),
-        category="aggregates",
         capability="pv",
     ),
     MarstekSensorEntityDescription(
@@ -546,7 +501,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_grid_power"),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_grid_import",
@@ -555,7 +509,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_grid_import")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_grid_export",
@@ -564,7 +517,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_grid_export")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_load_energy",
@@ -573,7 +525,6 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.ENERGY,
         state_class=SensorStateClass.TOTAL_INCREASING,
         value_fn=lambda data: _wh_to_kwh(data.get("aggregates", {}).get("total_load_energy")),
-        category="aggregates",
     ),
     MarstekSensorEntityDescription(
         key="system_total_offgrid_power",
@@ -582,209 +533,40 @@ AGGREGATE_SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
         value_fn=lambda data: data.get("aggregates", {}).get("total_offgrid_power"),
-        category="aggregates",
     ),
 )
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: MarstekConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Marstek sensor based on a config entry."""
-    coordinator = hass.data[DOMAIN][entry.entry_id][DATA_COORDINATOR]
-
-    entities = []
-
-    # Check if multi-device or single-device mode
-    if isinstance(coordinator, MarstekMultiDeviceCoordinator):
-        # Multi-device mode - create sensors for each device + aggregate sensors
-        for mac in coordinator.get_device_macs():
-            device_coordinator = coordinator.device_coordinators[mac]
-            device_data = next(d for d in coordinator.devices if (d.get("ble_mac") or d.get("wifi_mac")) == mac)
-
-            # Only the sensors this model can fill (device_capabilities.py).
-            for description in _device_descriptions(device_coordinator.device_model):
-                entities.append(
-                    MarstekMultiDeviceSensor(
-                        coordinator=coordinator,
-                        device_coordinator=device_coordinator,
-                        entity_description=description,
-                        device_mac=mac,
-                        device_data=device_data,
-                    )
-                )
-
-        # Add aggregate/system sensors
-        # Create a synthetic unique ID for the system device
-        all_macs = sorted(coordinator.get_device_macs())
-        system_unique_id = "_".join(all_macs)
-
-        for description in AGGREGATE_SENSOR_TYPES:
-            if description.capability and not coordinator.any_device_supports(description.capability):
-                continue
-            entities.append(
-                MarstekAggregateSensor(
-                    coordinator=coordinator,
-                    entity_description=description,
-                    system_unique_id=system_unique_id,
-                    device_count=len(all_macs),
-                )
-            )
-
-    else:
-        # Single device mode (legacy)
-        for description in _device_descriptions(coordinator.device_model):
-            entities.append(
-                MarstekSensor(
-                    coordinator=coordinator,
-                    entity_description=description,
-                    entry=entry,
-                )
-            )
-
-    async_add_entities(entities)
+    """Set up the sensors of every battery, and of the system if any."""
+    coordinator = entry.runtime_data.coordinator
+    async_add_entities(
+        battery_entities(coordinator, MarstekSensor, SENSOR_TYPES + PV_SENSOR_TYPES)
+        + system_entities(coordinator, MarstekSystemSensor, AGGREGATE_SENSOR_TYPES)
+    )
 
 
-def _device_descriptions(device_model: str) -> list[MarstekSensorEntityDescription]:
-    """Per-device sensor descriptions supported by this model."""
-    return [
-        description
-        for description in SENSOR_TYPES + PV_SENSOR_TYPES
-        if device_supports(device_model, description.capability)
-    ]
-
-
-class MarstekSensor(CategoryUseMixin, CoordinatorEntity, SensorEntity):
-    """Representation of a Marstek sensor."""
+class MarstekSensor(MarstekBatteryEntity, SensorEntity):
+    """Sensor of one battery; unknown when its category is stale."""
 
     entity_description: MarstekSensorEntityDescription
 
-    def __init__(
-        self,
-        coordinator: MarstekDataUpdateCoordinator,
-        entity_description: MarstekSensorEntityDescription,
-        entry: ConfigEntry,
-    ) -> None:
-        """Initialize the sensor."""
-        super().__init__(coordinator)
-        self.entity_description = entity_description
-        self._category_coordinator = coordinator
-        self._attr_has_entity_name = True
-        device_mac = entry.data.get("ble_mac") or entry.data.get("wifi_mac")
-        self._attr_unique_id = f"{device_mac}_{entity_description.key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device_mac)},
-            name=f"Marstek {entry.data['device']}",
-            manufacturer="Marstek",
-            model=entry.data["device"],
-            sw_version=str(entry.data.get("firmware", "Unknown")),
-        )
-
     @property
-    def native_value(self):
+    def native_value(self) -> Any:
         """Return the state of the sensor."""
-        return _native_value(self.entity_description, self.coordinator, self.coordinator.data)
-
-    @property
-    def available(self) -> bool:
-        """Return if entity is available - keep sensors available if we have data."""
-        if self.entity_description.available_fn:
-            return self.entity_description.available_fn(self.coordinator.data)
-        # Keep entity available if we have any data at all (prevents "unknown" on transient failures)
-        return self.coordinator.data is not None and len(self.coordinator.data) > 0
+        return self._value()
 
 
-class MarstekMultiDeviceSensor(CategoryUseMixin, CoordinatorEntity, SensorEntity):
-    """Representation of a Marstek sensor in multi-device mode."""
+class MarstekSystemSensor(MarstekSystemEntity, SensorEntity):
+    """Aggregate sensor of the "Marstek System" device."""
 
     entity_description: MarstekSensorEntityDescription
 
-    def __init__(
-        self,
-        coordinator: MarstekMultiDeviceCoordinator,
-        device_coordinator: MarstekDataUpdateCoordinator,
-        entity_description: MarstekSensorEntityDescription,
-        device_mac: str,
-        device_data: dict,
-    ) -> None:
-        """Initialize the sensor."""
-        super().__init__(coordinator)
-        self.entity_description = entity_description
-        self.device_coordinator = device_coordinator
-        self._category_coordinator = device_coordinator
-        self.device_mac = device_mac
-        self._attr_has_entity_name = True
-        self._attr_unique_id = f"{device_mac}_{entity_description.key}"
-
-        # Extract last 4 chars of MAC for device name differentiation
-        mac_suffix = device_mac.replace(":", "")[-4:]
-
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device_mac)},
-            name=f"Marstek {device_data.get('device', 'Device')} {mac_suffix}",
-            manufacturer="Marstek",
-            model=device_data.get("device", "Unknown"),
-            sw_version=str(device_data.get("firmware", "Unknown")),
-        )
-
     @property
-    def native_value(self):
+    def native_value(self) -> Any:
         """Return the state of the sensor."""
-        return _native_value(
-            self.entity_description,
-            self.device_coordinator,
-            self.coordinator.get_device_data(self.device_mac),
-        )
-
-    @property
-    def available(self) -> bool:
-        """Return if entity is available - keep sensors available if we have data."""
-        if self.entity_description.available_fn:
-            device_data = self.coordinator.get_device_data(self.device_mac)
-            return self.entity_description.available_fn(device_data)
-        # Keep entity available if device has any data at all (prevents "unknown" on transient failures)
-        device_data = self.coordinator.get_device_data(self.device_mac)
-        return device_data is not None and len(device_data) > 0
-
-
-class MarstekAggregateSensor(CoordinatorEntity, SensorEntity):
-    """Representation of an aggregate Marstek sensor across multiple devices."""
-
-    entity_description: MarstekSensorEntityDescription
-
-    def __init__(
-        self,
-        coordinator: MarstekMultiDeviceCoordinator,
-        entity_description: MarstekSensorEntityDescription,
-        system_unique_id: str,
-        device_count: int,
-    ) -> None:
-        """Initialize the aggregate sensor."""
-        super().__init__(coordinator)
-        self.entity_description = entity_description
-        self._attr_has_entity_name = True
-        self._attr_unique_id = f"{system_unique_id}_{entity_description.key}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"system_{system_unique_id}")},
-            name="Marstek System",
-            manufacturer="Marstek",
-            model="System",
-        )
-
-    @property
-    def native_value(self):
-        """Return the state of the sensor."""
-        if self.entity_description.value_fn:
-            return self.entity_description.value_fn(self.coordinator.data)
-        return None
-
-    @property
-    def available(self) -> bool:
-        """Return if entity is available - keep sensors available if we have data."""
-        if self.entity_description.available_fn:
-            return self.entity_description.available_fn(self.coordinator.data)
-        # Keep entity available if we have any aggregate data (prevents "unknown" on transient failures)
-        aggregates = self.coordinator.data.get("aggregates", {})
-        return aggregates is not None and len(aggregates) > 0
+        return self._value()

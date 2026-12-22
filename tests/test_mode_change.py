@@ -5,31 +5,22 @@ import pytest
 from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.marstek_local_api import button as btn
-from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api import services as svc
 from custom_components.marstek_local_api.const import DOMAIN
-from fakes import FakeApi, make, run
+from fakes import FakeApi, make, make_system, run
 
 PASSIVE = {"mode": "Passive", "passive_cfg": {"power": -1500, "cd_time": 600}}
 
 
-class _Entry:
-    entry_id = "e1"
-    options = {}
-    data = {}
-
-
 def _multi(hass, api, mac="aa"):
-    multi = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": mac}], 120, _Entry())
     device = make(hass, api, mac)
-    device.set_publisher(multi.async_publish)
-    multi.device_coordinators = {mac: device}
-    return multi, device
+    return make_system(hass, device), device
 
 
-async def test_mode_command_during_poll_is_not_overwritten(hass):
-    api = FakeApi()
-    c = make(hass, api)
+@pytest.mark.parametrize("firmware", [148, 151])  # 151: the poll reads the mode too
+async def test_mode_command_during_poll_is_not_overwritten(hass, firmware):
+    api = FakeApi(device={"device": "VenusE 3.0", "ver": firmware, "ble_mac": "aa"})
+    c = make(hass, api, firmware=firmware)
     await run(c)
     gate = api.gates["bat"] = asyncio.Event()
     poll = asyncio.create_task(run(c))
@@ -66,36 +57,29 @@ async def test_single_device_publication(hass):
     c._unschedule_refresh()
 
 
-async def test_multi_device_publication_goes_through_system(hass):
+async def test_publication_reaches_battery_and_system(hass):
     api = FakeApi()
     multi, device = _multi(hass, api)
     await run(device)
     notified = []
+    device.async_add_listener(lambda: notified.append(("battery", device.data["mode"]["mode"])))
     multi.async_add_listener(
-        lambda: notified.append(multi.data["devices"]["aa"]["mode"]["mode"])
+        lambda: notified.append(("system", multi.data["devices"]["aa"]["mode"]["mode"]))
     )
     api.values["mode"] = {"mode": "Passive"}
     await device.async_set_mode(PASSIVE)
     await hass.async_block_till_done()  # background read-back
-    # Local state published, then the read-back, both through the system.
-    assert notified == ["Passive", "Passive"]
+    # Local state published, then the read-back: the battery's entities;
+    # the system keeps the new state without writing its unchanged values.
+    assert notified == [("battery", "Passive")] * 2
+    assert multi.data["devices"]["aa"]["mode"]["mode"] == "Passive"
     assert api.calls[-1] == "mode"
-    multi._unschedule_refresh()
 
 
-@pytest.mark.parametrize("multi_device", [False, True])
-async def test_button_sends_one_command(hass, multi_device):
+async def test_button_sends_one_command(hass):
     api = FakeApi()
-    if multi_device:
-        multi, device = _multi(hass, api)
-        button = btn.MarstekMultiDeviceAutoModeButton(multi, device, "aa", {"device": "VenusE 3.0"})
-    else:
-        device = make(hass, api)
-
-        class Entry:
-            data = {"ble_mac": "aa", "device": "VenusE 3.0"}
-
-        button = btn.MarstekAutoModeButton(device, Entry())
+    multi, device = _multi(hass, api)
+    button = btn.MarstekModeButton(device, btn.BUTTON_TYPES[0])
     await run(device)
     await button.async_press()
     await hass.async_block_till_done()
@@ -171,7 +155,7 @@ async def test_multi_slot_services_read_back_once(hass, services):
     api.calls.clear()
     await _call(hass, "clear_manual_schedules", {})
     assert [c["manual_cfg"]["enable"] for c in api.set_calls] == [0] * 10
-    assert api.calls == ["mode"]
+    assert api.calls == []  # Manual already read back: nothing to confirm (lot 1)
     api.set_result = False
     with pytest.raises(HomeAssistantError, match=r"slots: \[0, 1"):
         await _call(hass, "clear_manual_schedules", {})
@@ -223,3 +207,39 @@ async def test_venus_e_mini_limits(hass, services):
     assert api.set_calls == []  # nothing written when one schedule is invalid
     await _call(hass, "clear_manual_schedules", {})
     assert [c["manual_cfg"]["time_num"] for c in api.set_calls] == list(range(6))
+
+
+async def test_late_answer_to_set_mode_reads_the_mode_back(hass):
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    api.calls.clear()
+    api.on_late_set_mode(PASSIVE, True)  # the client saw a late answer to ES.SetMode
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert api.calls == ["mode"]
+    await c.async_stop()
+    api.calls.clear()
+    api.on_late_set_mode(PASSIVE, True)  # entry unloaded: nothing
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert api.calls == []
+
+
+async def test_command_during_a_reload_has_its_own_message(hass):
+    from custom_components.marstek_local_api.api import MarstekClientClosed
+
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    api.set_result = MarstekClientClosed("UDP client for 192.0.2.1 is closed")
+    with pytest.raises(HomeAssistantError, match="reloading or stopping") as err:
+        await c.async_set_mode(PASSIVE)
+    assert "did not answer" not in str(err.value)
+
+
+async def test_closed_client_raises_the_closed_error():
+    from custom_components.marstek_local_api.api import MarstekClientClosed, MarstekUDPClient
+
+    client = MarstekUDPClient(None, host="192.0.2.1")
+    await client.disconnect()
+    with pytest.raises(MarstekClientClosed):
+        await client.set_es_mode({"mode": "Auto"})

@@ -1,23 +1,9 @@
 """Polling schedule: failed reads retried, force_full_poll, on-demand categories."""
+import asyncio
+
 from custom_components.marstek_local_api import binary_sensor as bs
-from custom_components.marstek_local_api import coordinator as co
 from custom_components.marstek_local_api import sensor as se
-from fakes import FakeApi, make, run
-
-
-class _Entry:
-    entry_id = "e1"
-    options = {}
-    data = {}
-
-
-def _age(c, seconds, *categories):
-    """Pretend the given categories (default: all) were read seconds earlier."""
-    for stamps in (c.category_last_updated, c.category_last_read):
-        for category in categories or list(stamps):
-            if category in stamps:
-                stamps[category] -= seconds
-    c._last_update_start -= seconds
+from fakes import FakeApi, age, make, run
 
 
 async def test_failed_category_is_read_again_next_cycle(hass):
@@ -28,12 +14,12 @@ async def test_failed_category_is_read_again_next_cycle(hass):
     assert api.calls == ["device", "es", "bat", "em", "mode"]
     api.calls.clear()
     api.values["em"] = {"a_power": 50}
-    _age(c, 120)
+    age(c, 120)
     await run(c)
     # em failed: read again; mode succeeded: not due before 9 minutes.
     assert api.calls == ["es", "bat", "em"]
     api.calls.clear()
-    _age(c, 120)
+    age(c, 120)
     await run(c)
     assert api.calls == ["es", "bat"]
 
@@ -43,7 +29,7 @@ async def test_device_due_after_slow_period(hass):
     c = make(hass, api)
     await run(c)
     api.calls.clear()
-    _age(c, 1140)  # 19 min: slow threshold is 20 min - 1 min
+    age(c, 1140)  # 19 min: slow threshold is 20 min - 1 min
     await run(c)
     assert api.calls == ["es", "bat", "em", "mode", "device"]
 
@@ -66,12 +52,12 @@ async def test_wifi_ble_only_read_when_used(hass):
     api = FakeApi()
     c = make(hass, api)
     await run(c)
-    _age(c, 1200)
+    age(c, 1200)
     api.calls.clear()
     await run(c)
     assert "wifi" not in api.calls and "ble" not in api.calls
     c.register_category_use("ble")
-    _age(c, 120)
+    age(c, 120)
     api.calls.clear()
     await run(c)
     assert api.calls == ["es", "bat", "ble"]  # read at once, not 20 min later
@@ -83,35 +69,16 @@ async def test_wifi_ble_only_read_when_used(hass):
 
 
 async def test_entities_declare_their_category(hass):
-    multi = co.MarstekMultiDeviceCoordinator(hass, [{"ble_mac": "aa"}], 120, _Entry())
     device = make(hass, FakeApi())
-    multi.device_coordinators = {"aa": device}
     wifi = next(d for d in se.SENSOR_TYPES if d.key == "wifi_rssi")
     ble = next(d for d in bs.BINARY_SENSOR_TYPES if d.key == "bluetooth_connected")
-    entities = [
-        se.MarstekMultiDeviceSensor(multi, device, wifi, "aa", {"device": "VenusE 3.0"}),
-        bs.MarstekMultiDeviceBinarySensor(multi, device, ble, "aa", {"device": "VenusE 3.0"}),
-    ]
+    entities = [se.MarstekSensor(device, wifi), bs.MarstekBinarySensor(device, ble)]
     for entity in entities:
         await entity.async_added_to_hass()
     assert device.is_category_used("wifi") and device.is_category_used("ble")
     for entity in entities:
         await entity.async_will_remove_from_hass()
     assert not device.is_category_used("wifi") and not device.is_category_used("ble")
-
-
-async def test_single_device_entity_declares_category(hass):
-    c = make(hass, FakeApi())
-
-    class Entry:
-        data = {"ble_mac": "aa", "device": "VenusE 3.0"}
-
-    wifi = next(d for d in se.SENSOR_TYPES if d.key == "wifi_rssi")
-    entity = se.MarstekSensor(c, wifi, Entry())
-    await entity.async_added_to_hass()
-    assert c.is_category_used("wifi")
-    await entity.async_will_remove_from_hass()
-    assert not c.is_category_used("wifi")
 
 
 PASSIVE = {"mode": "Passive", "passive_cfg": {"power": -1500, "cd_time": 600}}
@@ -128,7 +95,7 @@ async def test_frequent_commands_do_not_postpone_mode_poll(hass):
     api.calls.clear()
     mode_polls = []
     for minute in range(1, 11):
-        _age(c, 60)
+        age(c, 60)
         await c.async_set_mode(PASSIVE)  # same mode: no read-back
         await hass.async_block_till_done()
         if minute % 2 == 0:  # one poll every 120 s
@@ -160,3 +127,65 @@ async def test_read_back_only_when_mode_changes(hass):
     await c.async_set_mode(PASSIVE)
     await hass.async_block_till_done()
     assert api.calls == []
+
+
+async def test_sync_during_a_poll_completes_that_poll(hass):
+    """request_data_sync while a poll waits: the rest of that poll reads every
+    category; the next poll reads only what was read before the request
+    (es, battery), so ES.GetMode is not read twice."""
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    age(c, 120)
+    api.calls.clear()
+    gate = api.gates["es"] = asyncio.Event()
+    poll = asyncio.create_task(c.async_poll())
+    await asyncio.sleep(0)
+    c.force_full_poll()  # request_data_sync during the poll
+    gate.set()
+    await poll
+    assert api.calls == ["es", "bat", "em", "mode", "device"]
+    api.calls.clear()
+    await run(c)
+    assert api.calls == ["es", "bat"]
+    api.calls.clear()
+    await run(c)  # request served: back to the tiers
+    assert api.calls == ["es", "bat"] and c._force_since is None
+
+
+async def test_refresh_skipped_during_a_poll_publishes_nothing(hass):
+    """update_entity goes through async_refresh: nothing notified when skipped,
+    one notification of the battery and of the system when it polls."""
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    published = []
+    c.set_publisher(lambda: published.append("system"))
+    c.async_add_listener(lambda: published.append("battery"))
+    gate = api.gates["es"] = asyncio.Event()
+    poll = asyncio.create_task(c.async_poll())
+    await asyncio.sleep(0)
+    await c.async_refresh()  # update_entity during the poll: skipped
+    assert published == []
+    gate.set()
+    await poll
+    await c.async_refresh()
+    assert published == ["battery", "system"]
+
+
+async def test_async_sync_during_a_poll(hass):
+    """request_data_sync path while a poll waits: that poll ends with every
+    category, then the sync's own poll reads the rest at once."""
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    age(c, 120)
+    api.calls.clear()
+    gate = api.gates["es"] = asyncio.Event()
+    poll = asyncio.create_task(c.async_poll())
+    await asyncio.sleep(0)
+    sync = asyncio.create_task(c.async_sync())
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(poll, sync)
+    assert api.calls == ["es", "bat", "em", "mode", "device", "es", "bat"]

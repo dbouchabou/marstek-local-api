@@ -4,6 +4,166 @@ Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Ma
 version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [Lot 2 — en cours]
+
+Spécification : `docs/lot2-factorisation-parallelisme.md`.
+
+### Modifié (fonction E — factorisation)
+- Un seul chemin de code : une entrée à une batterie est traitée en mémoire comme une liste d'une
+  batterie (pas de migration des données de l'entrée), un seul coordinateur système, une seule classe
+  d'entité par plate-forme, un seul résolveur de batterie pour les services. `unique_id`, `entity_id`,
+  noms et identifiants d'appareils inchangés (figés par `tests/test_identities.py`).
+- Chaque entité de batterie écoute sa batterie : une commande de mode ou une relecture ne rafraîchit
+  plus que les entités de cette batterie (et les agrégats). Moment des relevés inchangé.
+- Diagnostics : un instantané par batterie avec l'état du disjoncteur, l'âge de la dernière lecture de
+  chaque catégorie et la cadence mesurée ; adresses MAC, IP, passerelle, DNS, SSID et titre masqués.
+- Entrée à une batterie : compteurs de la batterie (anti-recul) conservés au redémarrage et contrôle
+  d'identité (réparation si une autre batterie répond à l'adresse), comme pour les entrées multiples.
+- Modernisation : `entry.runtime_data`, descriptions d'entités figées, `config_entry` passé aux
+  coordinateurs, `DhcpServiceInfo` depuis `helpers.service_info.dhcp`, code mort retiré.
+
+### Modifié (fonction A — horloge et canal par batterie)
+- Chaque batterie a sa propre horloge à cadence fixe : un relevé toutes les `scan_interval` secondes,
+  de début à début. Si le relevé précédent n'est pas fini, l'échéance est sautée (journal DEBUG), jamais
+  empilée. Chaque batterie publie dès sa réponse ; une batterie lente ou muette ne retarde plus les
+  autres. Le coordinateur système ne relève plus rien : il recalcule les agrégats à chaque publication
+  d'une batterie, avec les dernières valeurs fraîches des autres.
+- Plus de départ décalé ni de délai aléatoire avant un relevé.
+- Démarrage : l'installation n'attend plus aucune batterie ; les entités sont créées tout de suite et
+  chaque batterie fait son premier relevé en tâche de fond (court : 5 s, un essai). Modèle et firmware
+  viennent de la configuration jusqu'au premier `Marstek.GetDevice`. Les compteurs sauvegardés sont
+  chargés avant toute publication.
+- Abandon rapide : si `ES.GetStatus` ne répond pas, le reste du relevé de cette batterie est abandonné
+  pour ce cycle.
+- `request_data_sync` : relevé complet immédiat de chaque batterie visée, en parallèle, sans décaler
+  les horloges. Demandé pendant un relevé, il le complète (toutes les catégories restantes) puis lance
+  un relevé complet aussitôt après.
+- Sauvegarde des compteurs : au plus une écriture par minute, jamais repoussée par les publications
+  (avant : après chaque cycle commun).
+- Diagnostics : cadence réelle mesurée par batterie de début à début des relevés de son horloge (pour
+  les diagnostics seulement). La fraîcheur des valeurs et la joignabilité se calculent sur
+  `scan_interval`, l'horloge étant à cadence fixe : avant, la durée réelle du cycle, qui restait gonflée
+  ~20 min après une coupure (une 2ᵉ coupure n'était vue qu'au bout de 16 min au lieu de 6).
+- Une réponse à `ES.SetMode` (acceptée, refusée ou tardive) rend la batterie joignable tout de suite.
+- Registre des appareils : API de Home Assistant 2026.12 (`config_entry_id`,
+  `async_get_device_by_identifier`) avec repli pour 2026.2 ; plus d'appel déprécié (supprimés en 2027).
+  Tests passés sur Home Assistant 2026.2.3 (Python 3.13) et 2026.12.2 (Python 3.14).
+- `homeassistant.update_entity` sur une entité de batterie relève cette batterie (disjoncteur respecté,
+  jamais deux relevés simultanés) et ne notifie rien si un relevé est déjà en cours.
+- `request_data_sync` avec `device_id` d'une batterie ne relève que cette batterie (l'appareil
+  « Marstek System » relève toutes les batteries de son entrée). Demandé pendant un relevé, la passe
+  suivante ne relit que ce qui avait été lu avant la demande (`ES.GetMode` jamais lu deux fois).
+- Totaux d'énergie du système : compteurs écrits au déchargement (rechargement, arrêt) en plus de
+  l'écriture différée d'une minute ; après un démarrage, les totaux restent inconnus tant que chaque
+  batterie n'a pas répondu une fois (ou 30 min), pour ne jamais publier un total sauvegardé en retard
+  (coupure brutale) puis le voir « reculer ».
+- Après déchargement, plus aucun relevé, publication, relecture du mode ni sauvegarde (toutes les tâches
+  de fond d'une batterie passent par un seul mécanisme, annulé au déchargement).
+- Entités système : état écrit seulement quand leurs valeurs changent (une commande de mode ne réécrit
+  plus les ~15 capteurs système).
+- Disjoncteur : avec l'abandon rapide, une batterie muette compte un échec par relevé (et non plus un
+  par requête) ; il s'ouvre donc après `max_failures` relevés (6 min par défaut au lieu de quelques
+  secondes). Comme l'essai de reprise a lieu toutes les 60 s et les relevés toutes les 120 s, chaque
+  relevé sert d'essai : une batterie muette coûte une fenêtre `ES.GetStatus` de 6 s (3 trames) par
+  relevé. Seuil inchangé : cette charge est faible et la batterie est revue dès sa première réponse.
+  Avec S.I.M.B.A qui commande chaque minute, ce sont en pratique ses commandes (3 trames en 12 s en
+  mode dégradé) qui servent d'essai de reprise : chacune rouvre la fenêtre de 60 s, les relevés de
+  l'horloge tombent dedans et sont sautés (0 `ES.GetStatus` en 32 min de coupure simulée). La batterie
+  est revue dès qu'elle répond à une commande (joignable aussitôt) ou à un relevé.
+
+### Modifié (fonction B — réémission rapide)
+- Dans une fenêtre d'attente, la même trame (même identifiant de message) est réémise toutes les 2 s
+  (`RESEND_INTERVAL`) tant qu'aucune réponse n'est arrivée ; la première réponse termine la commande,
+  les réponses en double (même tardives, pendant la commande suivante) sont ignorées et comptées.
+  Une trame perdue coûte 2 s au lieu d'environ 8 s.
+- Lectures : une fenêtre de 6 s (envois à 0, 2 et 4 s) au lieu de 2 essais de 6 s avec pause.
+  Premier relevé d'une batterie : une fenêtre de 5 s. Changement de mode : 2 fenêtres de 12 s (au lieu
+  de 3), avec réémission toutes les 2 s et pause entre les deux.
+- `request_delay` s'applique entre deux commandes différentes (pas entre réémissions) ; une batterie ne
+  reçoit jamais deux trames à moins de 2 s, y compris un changement de mode juste après une lecture.
+- Statistiques par commande : réémissions, réponses en double, latence depuis le premier envoi ;
+  `es_/bat_resend_total` et `es_/bat_duplicate_total` dans les diagnostics.
+- Effets : une batterie muette abandonne son relevé après 6 s (au lieu d'environ 14 s) ; un
+  `request_data_sync` visant une batterie muette dure d'autant moins ; un échec compte toujours une
+  fois par commande pour le disjoncteur.
+- Batterie muette (disjoncteur ouvert ou en essai de reprise) : un changement de mode se fait en une
+  seule fenêtre de 12 s avec une trame toutes les 4 s (`RESEND_INTERVAL_DEGRADED`), au lieu de 12 trames
+  en 23,5 s ; erreur « did not answer » si rien ne répond ; une réponse referme le disjoncteur.
+- Réponse tardive (arrivée après l'échec de la commande) : comptée à part (`late_responses`,
+  `*_late_total`) ; pour `ES.SetMode`, ligne INFO « Late answer to ES.SetMode… » et relecture du mode
+  si la batterie l'a appliqué (la commande annoncée « sans réponse » est retenue), ou « Late refusal of
+  ES.SetMode… » si elle l'a refusé (`set_result` faux ou erreur : aucune commande retenue). Dans les
+  deux cas la batterie redevient joignable.
+- Une réponse en erreur JSON-RPC à `ES.SetMode` est un refus (« refused … : API error … »), plus
+  « did not answer » : la batterie a répondu et redevient joignable.
+- Une réponse arrivée pendant la pause entre deux fenêtres termine la commande sans nouvelle trame.
+  Les datagrammes sans identifiant de message entier sont ignorés. Une commande interrompue par le
+  déchargement ne compte pas d'échec au disjoncteur.
+- Diagnostics : `total_attempts`, `*_request_total` et `*_success_rate` comptent désormais des
+  fenêtres d'attente (une commande = 1 fenêtre, 2 pour `ES.SetMode`) et non plus des envois : ils ne
+  sont pas comparables à ceux du lot 1. Les envois répétés sont dans `total_resends` / `*_resend_total`.
+- L'écart minimal de 2 s entre deux trames concerne les clients des batteries de l'intégration, y
+  compris au rechargement (dernière trame mémorisée par adresse, le nouveau client attend l'ancien) ;
+  la découverte et la validation du formulaire de configuration utilisent leur propre client.
+- Une commande en cours pendant un rechargement ou un arrêt reçoit une erreur distincte (« the Marstek
+  integration is reloading or stopping … not sent or not confirmed ») au lieu de « did not answer ».
+
+### Modifié (fonction C — mode lu à chaque relevé)
+- `ES.GetMode` est lu à chaque relevé pour les batteries de firmware ≥ 150
+  (`MODE_EVERY_CYCLE_MIN_FIRMWARE`) ; en dessous (V148, signalé sensible à cette lecture), il reste au
+  palier moyen (~10 min). L'option `poll_mode` désactive toujours la lecture du mode. Le firmware pris
+  en compte est celui connu au moment du relevé : une mise à jour 148 → 151 bascule sans redémarrage.
+- Un retour spontané en Auto (application, cloud, firmware) est vu au relevé suivant (≤ 2 min au lieu de
+  ≤ 10 min) si la batterie est encore en Auto à ce moment, avec l'événement
+  `marstek_local_api_mode_changed` et la ligne « Mode change not commanded » ; avec un contrôleur qui
+  renvoie Passif chaque minute, un épisode plus court peut passer entre deux relevés. Avec S.I.M.B.A
+  qui renvoie Passif chaque minute à phase fixe, la probabilité de voir un retour spontané en Auto est
+  faible (≈ décalage entre sa commande et le relevé / 120 s ; ~4 % dans la simulation).
+- Un mode commandé reste attribué à Home Assistant à la première lecture qui suit la commande, même
+  au-delà de 120 s (relevé abandonné, relecture sautée) : plus de faux « non commandé ».
+- Option `poll_mode` désactivée : plus aucune relecture du mode, ni après une commande, ni après une
+  réponse tardive à `ES.SetMode`. Après un retour de firmware 151 → 148, le mode reste lu à chaque
+  relevé jusqu'à la lecture suivante de `Marstek.GetDevice` (≤ 20 min).
+- Relecture après une commande : toujours seulement si le mode commandé diffère du dernier mode lu, et,
+  quand le mode est lu à chaque relevé, seulement si le prochain relevé de l'horloge de la batterie est
+  dans plus de 20 s (`MODE_READ_BACK_MIN_DELAY`).
+- Coût : 24 lectures `ES.GetMode` de plus par heure et par batterie de firmware ≥ 150 (30 par heure au
+  lieu de 6 avec un relevé toutes les 120 s), soit 48 de plus chez Olivier (Bureau 151, Cellier 150).
+
+### Ajouté / modifié (fonction D — disponibilité)
+- Nouveau capteur binaire « Reachable » par batterie (`{mac}_reachable`, connectivité, catégorie
+  diagnostic) : la batterie a répondu il y a moins de 2,5 périodes de relevé (sa cadence mesurée) ;
+  attribut `circuit_breaker` (`closed` / `open` / `half_open`) ; les secondes depuis la dernière
+  réponse restent le capteur « Last message received » (pas d'écriture d'état à chaque publication).
+  Toujours disponible lui-même ; inconnu au démarrage tant que la batterie n'a pas répondu ni dépassé
+  le seuil (pas de « off » à chaque redémarrage).
+- Les entités de batterie (capteurs, capteurs binaires) deviennent indisponibles quand
+  la batterie n'est pas joignable, au lieu de garder leur dernière valeur indéfiniment. La disponibilité
+  est réévaluée à chaque échéance de l'horloge, même sans réponse : avec un relevé toutes les 120 s,
+  une batterie muette passe indisponible au 3ᵉ relevé manqué (360 s après sa dernière réponse).
+- Capteurs binaires : valeur inconnue quand leur catégorie est périmée, comme les capteurs. En
+  particulier « CT connected » est inconnu en permanence si l'option `poll_em` est désactivée
+  (`EM.GetStatus` n'est plus lu ; avant, il gardait sa dernière valeur).
+- Exceptions : les compteurs d'énergie (`total_increasing`) restent disponibles avec leur dernière valeur
+  valide dès que la batterie a répondu une fois depuis le démarrage (indisponibles avant : jamais de
+  valeur en retard) ; « Last message received » et « Reachable » restent disponibles.
+- Entités système : disponibles tant qu'au moins une batterie est joignable ; leurs compteurs d'énergie
+  gardent leur dernière valeur quand aucune ne répond (pas de trou dans le tableau Énergie), avec la
+  règle de démarrage des totaux.
+- Réponse tardive à `ES.SetMode` : la commande est retenue, le changement de mode lu ensuite est
+  « commandé ». Une commande non confirmée n'est attribuée que jusqu'à l'horizon de fraîcheur du mode
+  (2,5 périodes du palier moyen, 25 min avec 120 s).
+- Les services (`set_passive_mode`, créneaux) et les boutons de mode ne dépendent pas de la
+  disponibilité : ils continuent d'essayer une batterie injoignable (fenêtre dégradée de la fonction B)
+  et remontent l'erreur « did not answer » si rien ne répond. Les boutons restent disponibles car Home
+  Assistant ignorerait sans erreur un appui (`button.press`) sur une entité indisponible.
+
+### À savoir pour la mise à jour (lot 2)
+- Une nouvelle entité par batterie : `binary_sensor.<appareil>_reachable`. Les `unique_id`, `entity_id`
+  et appareils existants sont inchangés (`tests/test_identities.py`).
+- Les automatisations qui lisent une entité de batterie doivent accepter l'état `unavailable` quand la
+  batterie ne répond plus.
+
 ## [Lot 1 — corrections sûres] — 22/12/2026
 
 Déployé le 22/12/2026 à 14 h 45 sur l'installation de référence (Home Assistant 2026.12.2,

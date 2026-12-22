@@ -5,6 +5,7 @@ DOMAIN: Final = "marstek_local_api"
 
 # Configuration keys
 CONF_PORT: Final = "port"
+CONF_DEVICES: Final = "devices"  # list of batteries of a multi-battery entry
 
 # Default values
 DEFAULT_PORT: Final = 30000
@@ -57,14 +58,23 @@ STORAGE_VERSION: Final = 1
 STORAGE_SAVE_DELAY: Final = 60  # seconds
 
 # Communication timeouts. Measured on 19/12/2026 (2 019 answers): 97 % in
-# less than 0.5 s, 3 % between 1 and 4 s, some later. Reads are repeated at
-# the next cycle, so they keep a short wait; a mode change (write) must not
-# be lost, so it gets a long wait and more attempts. A late answer to an
-# earlier attempt is still accepted (same message id for every attempt).
-COMMAND_TIMEOUT: Final = 6  # Timeout for read commands in seconds
-WRITE_COMMAND_TIMEOUT: Final = 12  # Timeout for ES.SetMode in seconds
-WRITE_COMMAND_MAX_ATTEMPTS: Final = 3  # Attempts for ES.SetMode
-COMMAND_MAX_ATTEMPTS: Final = 2  # Attempts per command before giving up
+# less than 0.5 s, 3 % between 1 and 4 s, some later. A command waits in
+# windows ("attempts"); inside a window the same frame (same message id) is
+# sent again every RESEND_INTERVAL seconds until the first answer, so a lost
+# datagram costs 2 s instead of a whole window. A late answer to an earlier
+# frame is accepted (same id), duplicates are ignored. Reads are repeated at
+# the next cycle: one window. A mode change (write) must not be lost: two
+# long windows. The first poll of a battery uses one short window.
+RESEND_INTERVAL: Final = 2  # Seconds between two frames to a battery
+COMMAND_TIMEOUT: Final = 6  # Window of a read (frames at 0, 2, 4 s)
+COMMAND_MAX_ATTEMPTS: Final = 1  # Windows of a read
+FIRST_POLL_TIMEOUT: Final = 5  # Window of a read until the battery answers once
+WRITE_COMMAND_TIMEOUT: Final = 12  # Window of ES.SetMode (frames every 2 s)
+WRITE_COMMAND_MAX_ATTEMPTS: Final = 2  # Windows of ES.SetMode
+# Circuit breaker open or probing (battery not answering): a mode change is
+# one 12 s window with a frame every 4 s, so a controller commanding every
+# minute does not send bursts to a battery that does not answer.
+RESEND_INTERVAL_DEGRADED: Final = 4
 COMMAND_BACKOFF_BASE: Final = 1.5  # Base delay for command retry backoff
 COMMAND_BACKOFF_FACTOR: Final = 2.0  # Multiplier for successive backoff delays
 COMMAND_BACKOFF_MAX: Final = 12.0  # Upper bound on backoff delay
@@ -94,17 +104,7 @@ ALL_API_METHODS: Final = [
 ]
 
 # JSON-RPC Error Codes (from API spec)
-ERROR_PARSE_ERROR: Final = -32700
-ERROR_INVALID_REQUEST: Final = -32600
 ERROR_METHOD_NOT_FOUND: Final = -32601
-ERROR_INVALID_PARAMS: Final = -32602
-ERROR_INTERNAL_ERROR: Final = -32603
-
-# Device models
-DEVICE_MODEL_VENUS_A: Final = "VenusA"
-DEVICE_MODEL_VENUS_C: Final = "VenusC"
-DEVICE_MODEL_VENUS_D: Final = "VenusD"
-DEVICE_MODEL_VENUS_E: Final = "VenusE"
 
 # Operating modes
 MODE_AUTO: Final = "Auto"
@@ -112,13 +112,17 @@ MODE_AI: Final = "AI"
 MODE_MANUAL: Final = "Manual"
 MODE_PASSIVE: Final = "Passive"
 
-OPERATING_MODES: Final = [MODE_AUTO, MODE_AI, MODE_MANUAL, MODE_PASSIVE]
-
 # Fired when a mode read differs from the previously read mode.
 EVENT_MODE_CHANGED: Final = f"{DOMAIN}_mode_changed"
 # A mode change seen within this many seconds of the matching accepted
 # command is attributed to Home Assistant.
 MODE_COMMAND_WINDOW: Final = 120
+# ES.GetMode is read at every poll from this firmware version on; below it
+# (V148, reported sensitive to this read) it stays in the medium tier.
+MODE_EVERY_CYCLE_MIN_FIRMWARE: Final = 150
+# With the mode read at every poll, a read-back after a command is only made
+# when the next poll of the battery is further away than this (seconds).
+MODE_READ_BACK_MIN_DELAY: Final = 20
 
 # Battery states
 BATTERY_STATE_IDLE: Final = "idle"
@@ -127,18 +131,9 @@ BATTERY_STATE_DISCHARGING: Final = "discharging"
 
 # Bluetooth states
 BLE_STATE_CONNECT: Final = "connect"
-BLE_STATE_DISCONNECT: Final = "disconnect"
 
 # CT states
-CT_STATE_DISCONNECTED: Final = 0
 CT_STATE_CONNECTED: Final = 1
-
-# Data keys
-DATA_COORDINATOR: Final = "coordinator"
-DATA_DEVICE_INFO: Final = "device_info"
-
-# Platforms
-PLATFORMS: Final = ["sensor", "binary_sensor", "button"]
 
 # Services
 SERVICE_REQUEST_SYNC: Final = "request_data_sync"
@@ -157,5 +152,4 @@ WEEKDAY_MAP: Final = {
     "sat": 32,  # 0100000
     "sun": 64,  # 1000000
 }
-WEEKDAYS_ALL: Final = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 MAX_SCHEDULE_SLOTS: Final = 10  # Venus C/E supports slots 0-9

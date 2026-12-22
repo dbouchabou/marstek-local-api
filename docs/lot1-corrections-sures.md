@@ -29,7 +29,7 @@ Correction :
 
 ## 2. Un seul chemin pour changer de mode (n° 5 + centralisation)
 - Nouvelle méthode du coordinateur de batterie : `async_set_mode(config: dict) -> None`
-  1. `await self.api.set_es_mode(config)` (l'API fait déjà 3 essais de 12 s ; ne rien réessayer au-dessus) ;
+  1. `await self.api.set_es_mode(config)` (l'API fait déjà ses essais — 3 × 12 s au lot 1, 2 fenêtres de 12 s avec réémission toutes les 2 s depuis le lot 2 ; ne rien réessayer au-dessus) ;
   2. si la batterie refuse (`False`) → `HomeAssistantError` « refus » ; si elle ne répond pas
      (`MarstekAPIError`) → `HomeAssistantError` « pas de réponse » (messages distincts) ;
   3. si accepté : enregistre la commande (point 7), écrit l'état local du mode via `_store_category("mode", …)`
