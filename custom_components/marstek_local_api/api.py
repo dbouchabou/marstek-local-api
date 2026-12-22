@@ -67,7 +67,8 @@ class MarstekUDPClient:
     the legacy "shared transport per port" approach. Benefits:
 
     * No race conditions on global mutable state.
-    * No need to filter incoming datagrams by host (one socket = one host).
+    * Each socket talks to one host; datagrams from any other address are
+      ignored (see ``_handle_message``).
     * No dispatch loop to N clients.
     * Discovery doesn't need to pause active clients (separate socket).
     * Firmware fault on one battery doesn't perturb the others' sockets.
@@ -252,6 +253,16 @@ class MarstekUDPClient:
             )
             raise
 
+    def _on_connection_lost(self, protocol: MarstekProtocol, exc: Exception | None) -> None:
+        """Forget a closed socket so the next command opens a new one."""
+        if protocol is not self.protocol:
+            return  # an older socket, already replaced
+        if exc is not None:
+            _LOGGER.warning("UDP socket for %s lost: %s", self.host or "broadcast", exc)
+        self.transport = None
+        self.protocol = None
+        self._connected = False
+
     async def disconnect(self) -> None:
         """Close this client's UDP socket."""
         if not self._connected:
@@ -279,10 +290,15 @@ class MarstekUDPClient:
     async def _handle_message(self, data: bytes, addr: tuple) -> None:
         """Dispatch a received datagram to the client's local handlers.
 
-        With per-entry sockets, this socket only receives datagrams sent in
-        response to commands from THIS client, so no host filtering is
-        required.
+        A client bound to a battery ignores datagrams from any other address
+        (another battery's broadcast answer, stray traffic). Discovery
+        clients (host None) accept every sender.
         """
+        if self.host and addr[0] != self.host:
+            _LOGGER.debug(
+                "Ignoring datagram from %s:%s (client for %s)", addr[0], addr[1], self.host,
+            )
+            return
         try:
             message = json.loads(data.decode())
             _LOGGER.debug(
@@ -736,6 +752,9 @@ class MarstekProtocol(asyncio.DatagramProtocol):
 
     def error_received(self, exc: Exception) -> None:
         _LOGGER.error("UDP protocol error (host=%s): %s", self.client.host, exc)
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self.client._on_connection_lost(self, exc)
 
 
 class MarstekAPIError(Exception):
