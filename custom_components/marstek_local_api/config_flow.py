@@ -54,12 +54,31 @@ def _entry_device(host: str, port: int, source: dict[str, Any], model: str | Non
     }
 
 
-async def validate_input(hass: HomeAssistant, data: dict[str, Any], use_ephemeral_port: bool = False) -> dict[str, Any]:
-    """Validate the user input allows us to connect."""
+async def discover_batteries(hass: HomeAssistant) -> list[dict[str, Any]]:
+    """Broadcast discovery with a temporary client (own ephemeral socket).
+
+    It does not disturb the batteries' clients (other sockets). Closed once,
+    whatever happens; an error gives an empty list (manual entry offered).
+    """
+    api = MarstekUDPClient(hass, remote_port=DEFAULT_PORT)
+    try:
+        await api.connect()
+        devices = await api.discover_devices()
+    except Exception as err:  # pylint: disable=broad-except
+        _LOGGER.error("Discovery failed: %s", err, exc_info=True)
+        return []
+    finally:
+        try:
+            await api.disconnect()
+        except Exception:  # pylint: disable=broad-except
+            pass
+    _LOGGER.info("Discovered %d device(s): %s", len(devices), devices)
+    return devices
+
+
+async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
+    """Validate the user input allows us to connect (temporary ephemeral socket)."""
     target_port = data.get(CONF_PORT, DEFAULT_PORT)
-    # With per-entry sockets, every client uses an ephemeral local port.
-    # The ``use_ephemeral_port`` argument is kept for backward compat with
-    # callers but is now a no-op (everything is ephemeral by design).
     api = MarstekUDPClient(hass, data.get(CONF_HOST), remote_port=target_port)
 
     try:
@@ -112,27 +131,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
 
         if user_input is None:
-            api = MarstekUDPClient(self.hass, remote_port=DEFAULT_PORT)
-            try:
-                await api.connect()
-                self._discovered_devices = await api.discover_devices()
-                _LOGGER.info(
-                    "Discovered %d device(s): %s",
-                    len(self._discovered_devices), self._discovered_devices,
-                )
-            except Exception as err:
-                _LOGGER.error("Discovery failed: %s", err, exc_info=True)
-                try:
-                    await api.disconnect()
-                except Exception:  # pylint: disable=broad-except
-                    pass
-                return await self.async_step_manual()
-            finally:
-                try:
-                    await api.disconnect()
-                except Exception:  # pylint: disable=broad-except
-                    pass
-
+            self._discovered_devices = await discover_batteries(self.hass)
             if not self._discovered_devices:
                 return await self.async_step_manual()
 
@@ -248,11 +247,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         host = discovery_info.ip
 
         try:
-            info = await validate_input(
-                self.hass,
-                {CONF_HOST: host, CONF_PORT: DEFAULT_PORT},
-                use_ephemeral_port=True
-            )
+            info = await validate_input(self.hass, {CONF_HOST: host, CONF_PORT: DEFAULT_PORT})
 
             unique_id = info.get("ble_mac")
             if not unique_id:
@@ -881,23 +876,8 @@ class OptionsFlow(config_entries.OptionsFlow):
         )
 
     async def _async_discover_devices(self) -> None:
-        """Discover devices using a temporary ephemeral-socket client.
-
-        With per-entry sockets, this temp client uses its own ephemeral port
-        and doesn't collide with active polling clients. No pause/resume.
-        """
-        self._discovered_devices = []
-        api = MarstekUDPClient(self.hass, remote_port=DEFAULT_PORT)
-        try:
-            await api.connect()
-            self._discovered_devices = await api.discover_devices()
-        except Exception as err:  # pylint: disable=broad-except
-            _LOGGER.error("Discovery failed during options flow: %s", err, exc_info=True)
-        finally:
-            try:
-                await api.disconnect()
-            except Exception:  # pylint: disable=broad-except
-                pass
+        """Discover the batteries (add_device step)."""
+        self._discovered_devices = await discover_batteries(self.hass)
 
 
 class CannotConnect(HomeAssistantError):

@@ -88,3 +88,31 @@ async def test_rename_and_remove_battery(flow_hass):
     assert entry.data == {"devices": [DEVICES[0], {**DEVICES[1], "device": "Salon"}]}
     await _options(hass, entry, {"action": "remove_device"}, {"device": 0})
     assert entry.data == {"devices": [{**DEVICES[1], "device": "Salon"}]}
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_discovery_client_closed_once(hass, monkeypatch, fails):
+    """One discovery function for the config and options flows: its client is
+    closed exactly once, an error gives no device."""
+    clients = []
+
+    class Client:
+        def __init__(self, hass, host=None, remote_port=30000, **_kwargs):
+            self.disconnects = 0
+            clients.append(self)
+
+        async def connect(self):
+            return None
+
+        async def discover_devices(self):
+            if fails:
+                raise OSError("no network")
+            return [{"name": "VenusE 3.0", "ip": "192.0.2.1", "mac": "aa"}]
+
+        async def disconnect(self):
+            self.disconnects += 1
+
+    monkeypatch.setattr(cf, "MarstekUDPClient", Client)
+    devices = await cf.discover_batteries(hass)
+    assert devices == ([] if fails else [{"name": "VenusE 3.0", "ip": "192.0.2.1", "mac": "aa"}])
+    assert [c.disconnects for c in clients] == [1]
