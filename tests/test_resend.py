@@ -267,3 +267,32 @@ async def test_answer_in_degraded_window_closes_the_breaker(battery):
     assert await client.set_es_mode({"mode": "Auto"}) is True
     assert transports[0].times() == [0, 4, 8]
     assert client.consecutive_failures == 0 and not client.breaker_tripped
+
+
+async def test_late_answer_to_a_failed_mode_change(battery, caplog):
+    """SetMode answered after it failed: counted as late (not duplicate), logged, owner told."""
+    client, transports = battery(never)
+    told = []
+    client.on_late_set_mode = lambda: told.append(1)
+    with pytest.raises(MarstekAPIError, match="No answer"):
+        await client.set_es_mode({"mode": "Passive"})
+    late = json.dumps(ok(transports[0].sent[-1][1], {"set_result": True})).encode()
+    with caplog.at_level("INFO"):
+        await client._handle_message(late, (HOST, 30000))
+        await client._handle_message(late, (HOST, 30000))  # and its duplicate
+    stats = client.get_command_stats("ES.SetMode")
+    assert stats["late_responses"] == 1 and stats["duplicate_responses"] == 1
+    assert told == [1]
+    assert "Late answer to ES.SetMode" in caplog.text
+    assert _command_diagnostics("x", stats)["x_late_total"] == 1
+
+
+async def test_late_answer_to_a_read_only_counted(battery, caplog):
+    client, transports = battery(never)
+    told = []
+    client.on_late_set_mode = lambda: told.append(1)
+    await client.send_command("ES.GetStatus")
+    late = json.dumps(ok(transports[0].sent[-1][1])).encode()
+    await client._handle_message(late, (HOST, 30000))
+    assert client.get_command_stats("ES.GetStatus")["late_responses"] == 1
+    assert told == [] and "Late answer" not in caplog.text

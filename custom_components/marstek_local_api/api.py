@@ -26,6 +26,7 @@ import random
 import socket
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
@@ -108,6 +109,8 @@ def _empty_command_stats() -> dict[str, Any]:
         "total_resends": 0,
         "last_resends": None,
         "duplicate_responses": 0,
+        # First answer received after the command had failed (no answer in time).
+        "late_responses": 0,
     }
 
 
@@ -184,8 +187,11 @@ class MarstekUDPClient:
         self._closed = False
         self._command_stats: dict[str, dict[str, Any]] = {}
         self._msg_id_counter = 0
-        # id -> [method, answered] of the last commands (late duplicates).
+        # id -> [method, answered, finished] of the last commands.
         self._recent_ids: OrderedDict[int, list] = OrderedDict()
+        # Called when ES.SetMode is answered after it failed (mode applied
+        # although the caller was told "no answer").
+        self.on_late_set_mode: Callable[[], None] | None = None
 
         # Per-client temporary handlers (used by send_command response wait
         # and by discover_devices). With per-entry sockets and the command
@@ -416,25 +422,40 @@ class MarstekUDPClient:
             )
 
     def _track_answer(self, message: dict) -> None:
-        """Count the answers to a command after the first one (duplicates).
+        """Count duplicate answers and late ones (after the command failed).
 
         Covers resent frames answered twice and answers arriving after the
         command ended, during the next one (its handler ignores other ids).
+        A late answer to ES.SetMode means the battery applied the mode
+        although the caller was told it did not answer: logged, and the
+        owner is told (it reads the mode back).
         """
         entry = self._recent_ids.get(message.get("id"))
         if entry is None:
             return
-        if entry[1]:
-            self._stats(entry[0])["duplicate_responses"] += 1
-        else:
-            entry[1] = True
+        method, answered, finished = entry
+        if answered:
+            self._stats(method)["duplicate_responses"] += 1
+            return
+        entry[1] = True
+        if not finished:
+            return
+        self._stats(method)["late_responses"] += 1
+        if method == METHOD_ES_SET_MODE:
+            _LOGGER.info(
+                "Late answer to %s from %s after the command failed: "
+                "the battery may have applied the mode", method, self.host,
+            )
+            if self.on_late_set_mode is not None:
+                self.on_late_set_mode()
 
-    def _remember_id(self, msg_id: int, method: str) -> None:
-        """Keep the id of a command to recognise its duplicate answers."""
+    def _remember_id(self, msg_id: int, method: str) -> list:
+        """Keep the id of a command to recognise its duplicate and late answers."""
         self._recent_ids.pop(msg_id, None)
-        self._recent_ids[msg_id] = [method, False]
+        entry = self._recent_ids[msg_id] = [method, False, False]
         while len(self._recent_ids) > _RECENT_IDS:
             self._recent_ids.popitem(last=False)
+        return entry
 
     async def _pace(self, method: str) -> None:
         """Wait before the first frame of a command.
@@ -521,7 +542,7 @@ class MarstekUDPClient:
         self._msg_id_counter = self._msg_id_counter % (MAX_MSG_ID - 1) + 1
         msg_id = self._msg_id_counter
         payload_str = json.dumps({"id": msg_id, "method": method, "params": params})
-        self._remember_id(msg_id, method)
+        recent = self._remember_id(msg_id, method)
 
         response_event = asyncio.Event()
         response_data: dict[str, Any] = {}
@@ -625,6 +646,7 @@ class MarstekUDPClient:
                     await _sleep(delay)
         finally:
             self.unregister_handler(handler)
+            recent[2] = True  # later answers are late (or duplicates)
 
         if last_exception:
             raise last_exception

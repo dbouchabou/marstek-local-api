@@ -206,3 +206,18 @@ async def test_venus_e_mini_limits(hass, services):
     assert api.set_calls == []  # nothing written when one schedule is invalid
     await _call(hass, "clear_manual_schedules", {})
     assert [c["manual_cfg"]["time_num"] for c in api.set_calls] == list(range(6))
+
+
+async def test_late_answer_to_set_mode_reads_the_mode_back(hass):
+    api = FakeApi()
+    c = make(hass, api)
+    await run(c)
+    api.calls.clear()
+    api.on_late_set_mode()  # the client saw a late answer to ES.SetMode
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert api.calls == ["mode"]
+    await c.async_stop()
+    api.calls.clear()
+    api.on_late_set_mode()  # entry unloaded: nothing
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert api.calls == []

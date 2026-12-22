@@ -482,6 +482,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         timer (end + interval) is not used (``update_interval`` None).
         """
         self.api = api
+        # ES.SetMode answered after it failed: the mode may have changed.
+        api.on_late_set_mode = self._on_late_set_mode
         self.battery = battery
         self.firmware_version = battery.firmware or 0
         self.device_model = battery.model or ""
@@ -955,6 +957,11 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     # ---- own clock -------------------------------------------------------
 
     @callback
+    def _on_late_set_mode(self) -> None:
+        """Read the mode back after a late answer to ES.SetMode (not once stopped)."""
+        self._async_spawn(self.async_poll_mode(), "read-back after a late answer")
+
+    @callback
     def async_start(self) -> None:
         """Poll now, then every scan_interval seconds measured start to start.
 
@@ -1188,4 +1195,5 @@ def _command_diagnostics(prefix: str, stats: dict[str, Any] | None) -> dict[str,
         f"{prefix}_last_error": stats.get("last_error"),
         f"{prefix}_resend_total": stats.get("total_resends", 0),
         f"{prefix}_duplicate_total": stats.get("duplicate_responses", 0),
+        f"{prefix}_late_total": stats.get("late_responses", 0),
     }
