@@ -33,8 +33,9 @@
 - Retirer la lecture du mode à chaque relevé (`MODE_EVERY_CYCLE_MIN_FIRMWARE`, `mode_every_cycle`, `MODE_READ_BACK_MIN_DELAY`) : le mode revient au palier moyen pour tous les firmwares.
 - Après chaque `ES.GetStatus` réussi, si la dernière commande acceptée est Passif et date de plus de 30 s, comparer `ongrid_power` (positif en décharge) à la puissance commandée P (même signe) :
   - P = 0 : contradiction si |ongrid_power| > 50 W ;
-  - P ≠ 0 : contradiction si la puissance dans le sens commandé est inférieure à 50 W (arrêt ou sens inverse).
+  - P ≠ 0 : contradiction si la puissance dans le sens commandé est inférieure à 50 W (ou à la moitié de |P| si |P| < 100 W) : arrêt ; ou sens inverse au-delà de 50 W.
 - Le passif arrivé à échéance (`cd_time`) compte aussi comme une contradiction tant que le mode n'a pas été relu depuis.
+- Un arrêt qui dure (batterie pleine commandée en charge) ne provoque qu'une lecture du mode, puis le palier moyen. Les autres contradictions (sens inverse, puissance alors que 0 W est commandé) le font relire à chaque relevé tant qu'il est lu Passif ; la lecture à mi-intervalle n'est sautée que la première fois.
 - En cas de contradiction, `ES.GetMode` est lu tout de suite dans ce relevé (si l'option `poll_mode` est active), et la lecture à mi-intervalle de ce cycle est sautée. Constantes nommées.
 - Après une commande acceptée, la relecture du mode est conservée telle quelle, sans la règle des 20 s.
 

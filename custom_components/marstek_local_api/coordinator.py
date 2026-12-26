@@ -574,7 +574,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._stopped = False  # set by async_stop: no poll, task or publication after
         self._unsub_half: CALLBACK_TYPE | None = None  # half-interval timer
         self._half_read_allowed = False  # by the last poll
-        self._half_read_skipped = False  # by the last poll, mode read instead
+        # Contradiction with the command for which the mode was already read.
+        self._checked_contradiction: str | None = None
         self._clock_started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
         self._category_users: dict[str, int] = {}
@@ -1011,28 +1012,33 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             and self._command_age() >= command["cd_time"]
         )
 
-    def _command_contradicted(self) -> bool:
-        """The battery no longer seems to follow the last command (Passive).
+    def _command_contradiction(self) -> str | None:
+        """How the battery contradicts the last command (Passive), None if it does not.
 
-        Its duration is over and the mode was not read since, or the grid
-        power (> 0: discharging, like the command) is not the commanded one.
-        False once the mode read shows that the battery left Passive.
+        "expired": its duration is over and the mode was not read since.
+        "active": power although 0 W is commanded. "idle" / "reversed": no
+        power, or power the other way (grid power > 0: discharging, like the
+        command). None once the mode read shows that it left Passive.
         """
         command = self._last_command
         if command is None or command["mode"] != MODE_PASSIVE:
-            return False
+            return None
         if not self._mode_unconfirmed and self._last_read_mode != MODE_PASSIVE:
-            return False
+            return None
         if self._passive_expired() and (
             self._mode_read_at < command["monotonic"] + command["cd_time"]
         ):
-            return True
+            return "expired"
         commanded, measured = command["power"], self.data["es"].get("ongrid_power")
         if commanded is None or measured is None or self._command_age() <= PASSIVE_CHECK_MIN_AGE:
-            return False
+            return None
         if commanded == 0:
-            return abs(measured) > PASSIVE_CHECK_POWER_W
-        return (measured if commanded > 0 else -measured) < PASSIVE_CHECK_POWER_W
+            return "active" if abs(measured) > PASSIVE_CHECK_POWER_W else None
+        followed = measured if commanded > 0 else -measured
+        if followed < -PASSIVE_CHECK_POWER_W:
+            return "reversed"
+        # Half the command below 100 W: a battery following 30 W is not idle.
+        return "idle" if followed < min(PASSIVE_CHECK_POWER_W, abs(commanded) / 2) else None
 
     def _check_mode_change(self, mode: str | None) -> None:
         """Fire EVENT_MODE_CHANGED when a read mode differs from the last one.
@@ -1094,7 +1100,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         and ES.GetMode must stay rare (resets reported on Venus V148). A
         Passive command repeated every minute then costs no read; a battery
         leaving the mode by itself is still seen by the periodic read and by
-        the power check of each poll (_command_contradicted). Never with the
+        the power check of each poll (_command_contradiction). Never with the
         poll_mode option off: the mode is then never read.
         """
         if not self.poll_mode:
@@ -1383,14 +1389,23 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         es_read = await self._fetch("es")
         if es_read is None:
             return
-        contradicted = bool(es_read) and self.poll_mode and self._command_contradicted()
-        # The mode read replaces the half-interval one, but never twice in a
-        # row: a lasting contradiction (full battery told to charge) must not
-        # starve the other categories.
-        self._half_read_skipped = contradicted and not self._half_read_skipped
-        self._half_read_allowed = not self._half_read_skipped
-        if contradicted and await self._fetch("mode") is None:
-            return
+        contradiction = self._command_contradiction() if es_read and self.poll_mode else None
+        known = contradiction == self._checked_contradiction
+        # "idle" may last (full battery told to charge): one read, then the
+        # periodic one. The others mean a battery out of control: read at
+        # every poll until it is seen out of Passive.
+        contradicted = contradiction is not None and not (known and contradiction == "idle")
+        # That read replaces the half-interval one the first time only: a
+        # lasting contradiction must not starve the other categories.
+        self._half_read_allowed = known or not contradicted
+        if contradicted:
+            mode_read = await self._fetch("mode")
+            if mode_read is None:
+                return
+            if mode_read:
+                self._checked_contradiction = contradiction
+        elif contradiction is None and es_read:
+            self._checked_contradiction = None
         if scheduled and not first and self._force_since is None:
             return
         for category in self._due_categories():

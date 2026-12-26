@@ -19,8 +19,8 @@ Spécification : `docs/lot3-charge-reduite.md`.
 - Rafale abandonnée à la première lecture sans réponse (une réponse en erreur n'est pas un silence).
 - Mode relu tous les 5 relevés pour tous les firmwares (annule la fonction C du lot 2), et tout de suite
   quand la puissance au réseau contredit la commande Passif ou que sa durée est écoulée. La lecture à
-  mi-intervalle est alors sautée, jamais deux fois de suite : une batterie pleine à qui l'on demande de
-  charger garde ses autres valeurs fraîches. Relecture après une commande conservée, sans la règle des 20 s.
+  mi-intervalle est alors sautée une fois. Une batterie pleine à qui l'on demande de charger ne provoque
+  qu'une relecture, et ses autres valeurs restent fraîches. Relecture après une commande conservée, sans la règle des 20 s.
 
 ### Corrigé
 - Une réponse en erreur JSON-RPC ferme le disjoncteur et rend la batterie joignable. Trame illisible ou

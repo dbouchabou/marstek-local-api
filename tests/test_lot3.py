@@ -209,7 +209,7 @@ async def test_silent_identity_abandons_the_first_poll(hass):
     (0, 50, False), (0, 51, True), (0, -51, True),
     (-2500, -2490, False), (-2500, -50, False), (-2500, -49, True), (-2500, 2490, True),
     (800, 790, False), (800, 50, False), (800, 0, True), (800, -300, True),
-    (800, None, False),
+    (800, None, False), (-30, -30, False), (-30, 0, True),
 ])
 async def test_mode_read_when_power_contradicts_the_command(hass, clock, power, ongrid, contradicted):
     api = FakeApi()
@@ -268,10 +268,12 @@ async def test_expired_passive_read_once(hass, clock):
     await c.async_stop()
 
 
-async def test_lasting_contradiction_does_not_starve_the_others(hass, clock):
-    """Full battery told to charge: mode read at every poll, the rest stays fresh."""
+@pytest.mark.parametrize(("ongrid", "mode_reads"), [(0, (60, 80)), (900, (360, 360))])
+async def test_lasting_contradiction_does_not_starve_the_others(hass, clock, ongrid, mode_reads):
+    """Told to charge, the mode staying Passive: full battery (idle) or discharging."""
     api = FakeApi()
-    api.values["es"]["ongrid_power"] = 0
+    api.values["mode"] = {"mode": "Passive"}
+    api.values["es"]["ongrid_power"] = ongrid
     c = await _start(hass, clock, api)
     await _command(c, clock, -2500, cd_time=DAY)
     api.log.clear()
@@ -279,7 +281,23 @@ async def test_lasting_contradiction_does_not_starve_the_others(hass, clock):
         await clock.advance(60)
         assert all(c.is_category_fresh(name) for name in ("es", "battery", "em", "mode"))
     counts = Counter(name for _, name in api.log)
-    assert counts["mode"] == counts["es"] == 360 and counts["device"] >= 5
+    assert counts["es"] == 360 and counts["device"] >= 5
+    assert mode_reads[0] <= counts["mode"] <= mode_reads[1]
+    await c.async_stop()
+
+
+async def test_full_battery_then_reversed_is_seen_at_the_next_poll(hass, clock):
+    """Idle confirmed once, then the battery returns to Auto and discharges."""
+    api = FakeApi()
+    api.values["mode"] = {"mode": "Passive"}
+    api.values["es"]["ongrid_power"] = 0
+    c = await _start(hass, clock, api)
+    await _command(c, clock, -2500)
+    await clock.advance(360)
+    api.values["mode"] = {"mode": "Auto"}
+    api.values["es"]["ongrid_power"] = 2490
+    await clock.advance(120)
+    assert c.data["mode"]["mode"] == "Auto"
     await c.async_stop()
 
 

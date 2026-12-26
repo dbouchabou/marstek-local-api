@@ -70,6 +70,7 @@ async def test_spontaneous_return_to_auto_reported_at_next_poll(full_hass, clock
         .device_coordinators["bc2a33000001"]
     # S.I.M.B.A commands Passive: read back at once, attributed to it.
     api.values["mode"] = {"mode": "Passive"}
+    api.values["es"]["ongrid_power"] = PASSIVE["passive_cfg"]["power"]
     await battery.async_set_mode(PASSIVE)
     await hass.async_block_till_done(wait_background_tasks=True)
     await clock.advance(120)
@@ -77,6 +78,7 @@ async def test_spontaneous_return_to_auto_reported_at_next_poll(full_hass, clock
     assert [(e.data["to_mode"], e.data["commanded"]) for e in events] == [("Passive", True)]
     # Back to Auto by itself, discharging instead of charging: next poll.
     api.values["mode"] = {"mode": "Auto"}
+    api.values["es"]["ongrid_power"] = 312
     await clock.advance(120)
     await hass.async_block_till_done()
     assert [(e.data["to_mode"], e.data["commanded"], e.data["passive_expired"])
