@@ -51,7 +51,7 @@
       },
       "scan_interval": {
         "title": "Update interval",
-        "description": "How often (in seconds) Home Assistant polls each battery for high-priority data (ES.GetStatus: powers, state of charge, energy). The other data (battery, energy meter, mode: every 5 polls; device, Wi-Fi, Bluetooth: every 30 polls) is read one request at a time, half-way between two polls. Lower values give fresher data but increase UDP pressure on the battery firmware. Range: 15-900 seconds.",
+        "description": "How often (in seconds) Home Assistant polls each battery for high-priority data (ES.GetStatus: powers, state of charge, energy). The other data (battery, energy meter, mode: every 5 polls and at most every 10 minutes; device, Wi-Fi, Bluetooth: every 30 polls and at most every hour) is read one request at a time, half-way between two polls. Lower values give fresher data but increase UDP pressure on the battery firmware. Range: 15-900 seconds.",
         "data": {
           "scan_interval": "Update interval (seconds)"
         }

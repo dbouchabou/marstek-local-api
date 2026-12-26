@@ -21,6 +21,7 @@
 ## C2. `Bat.GetStatus` tous les 5 relevés
 - « battery » passe au palier moyen. Exception : si `ES.GetStatus` ne fournit pas `bat_soc`, « battery » reste à chaque relevé (l'état de charge n'a pas d'autre source).
 - Palier lent (device, wifi, ble) : 30 relevés au lieu de 10.
+- Période minimale : 10 min (palier moyen) et 1 h (palier lent). Un intervalle court n'accélère que `ES.GetStatus` (puissances, état de charge, énergie).
 
 ## C3. État de charge pris dans `ES.GetStatus`
 - Une seule fonction donne l'état de charge d'une batterie : `es.bat_soc` si « es » est frais et le contient, sinon `battery.soc` si « battery » est frais, sinon inconnu. Utilisée par « State of charge », « Available capacity », les agrégats (moyenne, capacité disponible) et l'événement de changement de mode.

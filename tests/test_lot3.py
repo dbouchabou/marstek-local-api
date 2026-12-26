@@ -53,6 +53,27 @@ async def test_24_hours_of_one_battery(hass, clock, firmware):
     await c.async_stop()
 
 
+@pytest.mark.parametrize("interval", [30, 60])
+async def test_short_interval_only_speeds_up_es(hass, clock, interval):
+    api = FakeApi()
+    c = make(hass, api)
+    c._scan_interval = interval
+    c.register_category_use("wifi")
+    c.async_start()
+    await clock.advance(0)
+    api.log.clear()
+    for _ in range(DAY // interval):
+        await clock.advance(interval)
+        assert all(c.is_category_fresh(name) for name in ("es", "battery", "em", "mode"))
+    counts = Counter(name for _, name in api.log)
+    assert counts["es"] == DAY // interval
+    assert all(125 <= counts[name] <= 152 for name in ("bat", "em", "mode"))
+    assert counts["device"] <= 25 and counts["wifi"] <= 25
+    times = [at for at, _ in api.log]
+    assert min(b - a for a, b in zip(times, times[1:])) >= 15
+    await c.async_stop()
+
+
 async def test_every_category_of_a_pv_model_stays_fresh(hass, clock):
     api = FakeApi(device={"device": "VenusD", "ver": 151, "ble_mac": "aa"})
     api.values["pv"] = {"pv_power": 100}

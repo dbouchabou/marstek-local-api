@@ -42,6 +42,8 @@ from .const import (
     FIRST_POLL_TIMEOUT,
     METHOD_BATTERY_STATUS,
     METHOD_ES_STATUS,
+    MIN_PERIOD_MEDIUM,
+    MIN_PERIOD_SLOW,
     MODE_AI,
     MODE_AUTO,
     MODE_COMMAND_WINDOW,
@@ -78,6 +80,11 @@ TIER_MULTIPLIERS: dict[str, int] = {
     TIER_FAST: UPDATE_INTERVAL_FAST,
     TIER_MEDIUM: UPDATE_INTERVAL_MEDIUM,
     TIER_SLOW: UPDATE_INTERVAL_SLOW,
+}
+TIER_MIN_PERIODS: dict[str, int] = {
+    TIER_FAST: 0,
+    TIER_MEDIUM: MIN_PERIOD_MEDIUM,
+    TIER_SLOW: MIN_PERIOD_SLOW,
 }
 # In priority order: "es" opens every poll, the others follow when due.
 CATEGORY_TIERS: dict[str, str] = {
@@ -632,7 +639,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     def _category_period(self, category: str) -> float:
         """Nominal seconds between two reads of a category (its tier)."""
-        return TIER_MULTIPLIERS[CATEGORY_TIERS.get(category, TIER_FAST)] * self.poll_period
+        tier = CATEGORY_TIERS.get(category, TIER_FAST)
+        return max(TIER_MULTIPLIERS[tier] * self.poll_period, TIER_MIN_PERIODS[tier])
 
     @staticmethod
     def _horizon(period: float) -> float:

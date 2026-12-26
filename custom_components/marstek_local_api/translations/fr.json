@@ -51,7 +51,7 @@
       },
       "scan_interval": {
         "title": "Intervalle de mise à jour",
-        "description": "Fréquence (en secondes) à laquelle Home Assistant interroge chaque batterie pour les données prioritaires (ES.GetStatus : puissances, état de charge, énergie). Les autres données (batterie, compteur d'énergie, mode : tous les 5 relevés ; appareil, Wi-Fi, Bluetooth : tous les 30 relevés) sont lues une requête à la fois, à mi-chemin entre deux relevés. Des valeurs plus basses donnent des données plus fraîches mais augmentent la pression UDP sur le firmware. Plage : 15-900 secondes.",
+        "description": "Fréquence (en secondes) à laquelle Home Assistant interroge chaque batterie pour les données prioritaires (ES.GetStatus : puissances, état de charge, énergie). Les autres données (batterie, compteur d'énergie, mode : tous les 5 relevés, au plus toutes les 10 minutes ; appareil, Wi-Fi, Bluetooth : tous les 30 relevés, au plus toutes les heures) sont lues une requête à la fois, à mi-chemin entre deux relevés. Des valeurs plus basses donnent des données plus fraîches mais augmentent la pression UDP sur le firmware. Plage : 15-900 secondes.",
         "data": {
           "scan_interval": "Intervalle de mise à jour (secondes)"
         }

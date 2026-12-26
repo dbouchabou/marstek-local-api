@@ -13,7 +13,8 @@ Spécification : `docs/lot3-charge-reduite.md`.
   autre lecture, celle dont la dernière tentative est la plus ancienne parmi celles à faire. Rafale
   seulement au premier relevé et sur demande (`request_data_sync`, `update_entity`).
 - `Bat.GetStatus` tous les 5 relevés (à chaque relevé, à mi-intervalle, si `ES.GetStatus` ne donne pas
-  l'état de charge) ; modèle, Wi-Fi et Bluetooth tous les 30 relevés.
+  l'état de charge) ; modèle, Wi-Fi et Bluetooth tous les 30 relevés. Jamais plus
+  souvent que toutes les 10 min et toutes les heures : réduire l'intervalle n'accélère que `ES.GetStatus`.
 - État de charge pris dans `ES.GetStatus`, sinon dans `Bat.GetStatus` : une seule fonction pour les
   capteurs, les agrégats et l'événement de changement de mode. Capacité nominale : dernière valeur valide.
 - Rafale abandonnée à la première lecture sans réponse (une réponse en erreur n'est pas un silence).

@@ -48,6 +48,10 @@ DISCOVERY_BROADCAST_INTERVAL: Final = 2  # Broadcast every 2 seconds during disc
 UPDATE_INTERVAL_FAST: Final = 1  # ES
 UPDATE_INTERVAL_MEDIUM: Final = 5  # Battery status, EM, PV, Mode
 UPDATE_INTERVAL_SLOW: Final = 30  # Device, WiFi, BLE
+# Shortest period of these tiers (seconds): a short scan interval refreshes
+# ES.GetStatus only, never the requests suspected of freezing the battery.
+MIN_PERIOD_MEDIUM: Final = 600
+MIN_PERIOD_SLOW: Final = 3600
 
 # A value is shown as unknown once its category missed this many polls in a
 # row (measured from the real cycle length of its tier).
