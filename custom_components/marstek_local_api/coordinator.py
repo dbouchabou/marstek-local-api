@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
@@ -117,8 +117,8 @@ class BatteryConfig:
 
     ``key``: Bluetooth MAC, else Wi-Fi MAC: prefix of the entity unique_id
     and identifier of the Home Assistant device. ``device_name``: name of
-    that device ("Marstek <model>" for a one-battery entry, followed by the
-    last 4 MAC digits in a multi-battery entry).
+    that device: the name given by the user, else "Marstek <model>" (followed
+    by the last 4 MAC digits in a multi-battery entry).
     """
 
     key: str | None
@@ -133,9 +133,11 @@ class BatteryConfig:
         """Battery of a multi-battery list (``in_list``) or of a one-battery entry."""
         key = device_key(device)
         model = device.get("device")
-        name = f"Marstek {model or 'Device'}"
-        if in_list:
-            name = f"{name} {(key or '').replace(':', '')[-4:]}"
+        name = device.get("name")
+        if not name:
+            name = f"Marstek {model or 'Device'}"
+            if in_list:
+                name = f"{name} {(key or '').replace(':', '')[-4:]}"
         return cls(
             key=key,
             host=device[CONF_HOST],
@@ -155,6 +157,30 @@ def entry_batteries(data: Mapping[str, Any]) -> list[BatteryConfig]:
     if CONF_DEVICES in data:
         return [BatteryConfig.from_entry_device(d, in_list=True) for d in data[CONF_DEVICES]]
     return [BatteryConfig.from_entry_device(data, in_list=False)]
+
+
+def system_unique_id(batteries: Iterable[BatteryConfig]) -> str:
+    """Prefix of the system entities' unique_id (sorted configured battery keys)."""
+    return "_".join(sorted({str(battery.key) for battery in batteries}))
+
+
+def system_identifier(batteries: Iterable[BatteryConfig]) -> str:
+    """Identifier of the "Marstek System" device."""
+    return f"system_{system_unique_id(batteries)}"
+
+
+def entry_identifiers(data: Mapping[str, Any]) -> set[str | None]:
+    """Identifiers of the devices of a config entry: its batteries, its system."""
+    batteries = entry_batteries(data)
+    identifiers = {battery.key for battery in batteries}
+    if CONF_DEVICES in data:
+        identifiers.add(system_identifier(batteries))
+    return identifiers
+
+
+def counters_store(hass: HomeAssistant, entry_id: str) -> Store:
+    """File keeping the energy counters of a config entry."""
+    return Store(hass, STORAGE_VERSION, f"{DOMAIN}.{entry_id}")
 
 
 def _clean_mac(mac: str | None) -> str:
@@ -247,9 +273,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self.system_counters = SystemCounters(
             [battery.key for battery in self.batteries if battery.key]
         )
-        self._store: Store = Store(
-            hass, STORAGE_VERSION, f"{DOMAIN}.{config_entry.entry_id}"
-        )
+        self._store = counters_store(hass, config_entry.entry_id)
         self._save_pending = False
         self._closed = False  # set by async_close: nothing published or saved after
         self._scan_interval = scan_interval
@@ -257,10 +281,15 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         super().__init__(hass, _LOGGER, config_entry=config_entry, name="Marstek System")
 
     async def async_setup(self) -> None:
-        """Set up one coordinator per battery and restore saved counters."""
+        """Set up one coordinator per battery and restore saved counters.
+
+        A battery whose socket does not open keeps its coordinator and its
+        entities: its next command opens the socket (send_command).
+        """
         stored = (await self._store.async_load()) or {}
         self.system_counters.load_state(stored.get("system"))
 
+        connected = False
         for battery in self.batteries:
             # Each battery gets its own ephemeral UDP socket (see api.py).
             api = MarstekUDPClient(
@@ -273,9 +302,9 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
             try:
                 await api.connect()
+                connected = True
             except Exception as err:  # noqa: BLE001
-                _LOGGER.error("Failed to connect to device %s: %s", battery.key, err)
-                continue
+                _LOGGER.error("Failed to open the socket of %s: %s", battery.key, err)
 
             coordinator = MarstekDataUpdateCoordinator(
                 self.hass,
@@ -289,7 +318,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             coordinator.set_publisher(self.async_publish)
             self.device_coordinators[battery.key] = coordinator
 
-        if not self.device_coordinators:
+        if not connected:
             raise ConfigEntryNotReady(
                 "Failed to connect to Marstek device(s) at "
                 + ", ".join(battery.host for battery in self.batteries)
@@ -351,11 +380,6 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     def answered_since_start(self) -> bool:
         """At least one battery answered since the entry was loaded."""
         return any(c.answered_since_start for c in self.device_coordinators.values())
-
-    @property
-    def system_unique_id(self) -> str:
-        """Prefix of the system entities' unique_id (sorted battery keys)."""
-        return "_".join(sorted(str(key) for key in self.device_coordinators))
 
     def any_device_supports(self, capability: str | None) -> bool:
         """Return True if at least one battery has the capability."""

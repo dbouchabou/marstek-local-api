@@ -18,7 +18,12 @@ from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import MarstekDataUpdateCoordinator, MarstekSystemCoordinator
+from .coordinator import (
+    MarstekDataUpdateCoordinator,
+    MarstekSystemCoordinator,
+    system_identifier,
+    system_unique_id,
+)
 from .device_capabilities import device_supports
 
 MANUFACTURER = "Marstek"
@@ -169,13 +174,12 @@ class MarstekSystemEntity(MarstekEntity):
         description: MarstekEntityDescription,
     ) -> None:
         """Initialize the system entity."""
-        system_unique_id = coordinator.system_unique_id
         super().__init__(
             coordinator,
             description,
-            system_unique_id,
+            system_unique_id(coordinator.batteries),
             DeviceInfo(
-                identifiers={(DOMAIN, f"system_{system_unique_id}")},
+                identifiers={(DOMAIN, system_identifier(coordinator.batteries))},
                 name="Marstek System",
                 manufacturer=MANUFACTURER,
                 model="System",

@@ -1,8 +1,9 @@
 """Options flow: battery list edits (edit IP, add, rename, remove) store the same data."""
 import pytest
+from homeassistant.helpers import device_registry as dr
 
 from custom_components.marstek_local_api import config_flow as cf
-from fakes import FakeClient, setup_entry
+from fakes import FakeClient, device_id_of, setup_entry
 
 DEVICES = [
     {"host": f"192.0.2.{i}", "port": 30000, "wifi_mac": f"60cf8400000{i}",
@@ -81,13 +82,20 @@ async def test_add_battery_manually(flow_hass):
 async def test_rename_and_remove_battery(flow_hass):
     hass = flow_hass
     entry = await setup_entry(hass, {"devices": DEVICES})
-    # The model answered at the reload would overwrite the name otherwise
-    # (pre-existing: the "device" key is both the name and the model).
-    FakeClient.answers["192.0.2.2"]["device"] = "Salon"
     await _options(hass, entry, {"action": "rename_device"}, {"device": 1, "name": "Salon"})
-    assert entry.data == {"devices": [DEVICES[0], {**DEVICES[1], "device": "Salon"}]}
+    # The name has its own field; "device" stays the model.
+    renamed = {**DEVICES[1], "name": "Salon"}
+    assert entry.data == {"devices": [DEVICES[0], renamed]}
+    await hass.async_block_till_done(wait_background_tasks=True)
+    battery = entry.runtime_data.coordinator.device_coordinators["bc2a33000002"]
+    battery._update_device_version({"device": "VenusE 3.0", "ver": 152})  # keeps the name
+    renamed["firmware"] = 152
+    assert entry.data == {"devices": [DEVICES[0], renamed]}
+    FakeClient.answers["192.0.2.2"]["ver"] = 152
+    device = dr.async_get(hass).async_get(device_id_of(hass, "bc2a33000002"))
+    assert (device.name, device.model) == ("Salon", "VenusE 3.0")
     await _options(hass, entry, {"action": "remove_device"}, {"device": 0})
-    assert entry.data == {"devices": [{**DEVICES[1], "device": "Salon"}]}
+    assert entry.data == {"devices": [renamed]}
 
 
 @pytest.mark.parametrize("fails", [False, True])

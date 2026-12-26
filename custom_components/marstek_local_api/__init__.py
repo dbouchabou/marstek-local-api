@@ -5,6 +5,7 @@ import logging
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceEntry
 
 from .const import (
     DEFAULT_MAX_FAILURES,
@@ -16,6 +17,8 @@ from .coordinator import (
     MarstekConfigEntry,
     MarstekRuntimeData,
     MarstekSystemCoordinator,
+    counters_store,
+    entry_identifiers,
     loaded_entries,
 )
 from .services import async_setup_services, async_unload_services
@@ -89,6 +92,21 @@ async def async_unload_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     await _async_teardown(hass, entry, entry.runtime_data.coordinator)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> None:
+    """Delete the saved energy counters of a removed entry."""
+    await counters_store(hass, entry.entry_id).async_remove()
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: MarstekConfigEntry, device: DeviceEntry
+) -> bool:
+    """Allow deleting a device that is no longer a configured battery nor the system."""
+    return not any(
+        (DOMAIN, identifier) in device.identifiers
+        for identifier in entry_identifiers(entry.data)
+    )
 
 
 async def _async_teardown(
