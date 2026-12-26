@@ -45,9 +45,9 @@ DISCOVERY_TIMEOUT: Final = 9  # Discovery window in seconds
 DISCOVERY_BROADCAST_INTERVAL: Final = 2  # Broadcast every 2 seconds during discovery
 
 # Polling tiers (in multiples of the scan interval, scheduled by elapsed time)
-UPDATE_INTERVAL_FAST: Final = 1  # ES, Battery status
-UPDATE_INTERVAL_MEDIUM: Final = 5  # EM, PV, Mode
-UPDATE_INTERVAL_SLOW: Final = 10  # Device, WiFi, BLE
+UPDATE_INTERVAL_FAST: Final = 1  # ES
+UPDATE_INTERVAL_MEDIUM: Final = 5  # Battery status, EM, PV, Mode
+UPDATE_INTERVAL_SLOW: Final = 30  # Device, WiFi, BLE
 
 # A value is shown as unknown once its category missed this many polls in a
 # row (measured from the real cycle length of its tier).
@@ -117,12 +117,12 @@ EVENT_MODE_CHANGED: Final = f"{DOMAIN}_mode_changed"
 # A mode change seen within this many seconds of the matching accepted
 # command is attributed to Home Assistant.
 MODE_COMMAND_WINDOW: Final = 120
-# ES.GetMode is read at every poll from this firmware version on; below it
-# (V148, reported sensitive to this read) it stays in the medium tier.
-MODE_EVERY_CYCLE_MIN_FIRMWARE: Final = 150
-# With the mode read at every poll, a read-back after a command is only made
-# when the next poll of the battery is further away than this (seconds).
-MODE_READ_BACK_MIN_DELAY: Final = 20
+# The measured grid power is compared with a Passive command once the command
+# is older than this (seconds): time for the battery to reach the power.
+PASSIVE_CHECK_MIN_AGE: Final = 30
+# Below this grid power (W) a battery is not following a charge or discharge
+# command; above it, it is not following a 0 W command.
+PASSIVE_CHECK_POWER_W: Final = 50
 
 # Battery states
 BATTERY_STATE_IDLE: Final = "idle"

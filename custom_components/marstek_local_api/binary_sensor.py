@@ -30,13 +30,13 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         key="charging_enabled",
         name="Charging enabled",
         # A permission, not a charging state: no BATTERY_CHARGING class.
-        value_fn=lambda data: data.get("battery", {}).get("charg_flag", False),
+        value_fn=lambda data: data.get("battery", {}).get("charg_flag"),
         category="battery",
     ),
     MarstekBinarySensorEntityDescription(
         key="discharging_enabled",
         name="Discharging enabled",
-        value_fn=lambda data: data.get("battery", {}).get("dischrg_flag", False),
+        value_fn=lambda data: data.get("battery", {}).get("dischrg_flag"),
         category="battery",
     ),
     # Bluetooth connection

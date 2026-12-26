@@ -17,11 +17,12 @@ def _multi(hass, api, mac="aa"):
     return make_system(hass, device), device
 
 
-@pytest.mark.parametrize("firmware", [148, 151])  # 151: the poll reads the mode too
+@pytest.mark.parametrize("firmware", [148, 151])
 async def test_mode_command_during_poll_is_not_overwritten(hass, firmware):
     api = FakeApi(device={"device": "VenusE 3.0", "ver": firmware, "ble_mac": "aa"})
     c = make(hass, api, firmware=firmware)
     await run(c)
+    c.force_full_poll()  # burst reading the battery, then the mode
     gate = api.gates["bat"] = asyncio.Event()
     poll = asyncio.create_task(run(c))
     await asyncio.sleep(0)

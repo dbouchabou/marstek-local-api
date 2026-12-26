@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
@@ -11,12 +11,12 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HassJob, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .api import (
     MarstekAPIError,
@@ -45,10 +45,10 @@ from .const import (
     MODE_AI,
     MODE_AUTO,
     MODE_COMMAND_WINDOW,
-    MODE_EVERY_CYCLE_MIN_FIRMWARE,
     MODE_MANUAL,
     MODE_PASSIVE,
-    MODE_READ_BACK_MIN_DELAY,
+    PASSIVE_CHECK_MIN_AGE,
+    PASSIVE_CHECK_POWER_W,
     STALENESS_MISSED_POLLS,
     STORAGE_SAVE_DELAY,
     STORAGE_VERSION,
@@ -79,9 +79,10 @@ TIER_MULTIPLIERS: dict[str, int] = {
     TIER_MEDIUM: UPDATE_INTERVAL_MEDIUM,
     TIER_SLOW: UPDATE_INTERVAL_SLOW,
 }
+# In priority order: "es" opens every poll, the others follow when due.
 CATEGORY_TIERS: dict[str, str] = {
     "es": TIER_FAST,
-    "battery": TIER_FAST,
+    "battery": TIER_MEDIUM,
     "em": TIER_MEDIUM,
     "pv": TIER_MEDIUM,
     "mode": TIER_MEDIUM,
@@ -90,6 +91,19 @@ CATEGORY_TIERS: dict[str, str] = {
     "ble": TIER_SLOW,
 }
 STATIC_CATEGORIES = frozenset({"device", "wifi", "ble", "_diagnostic"})
+# MarstekUDPClient method reading each category.
+CATEGORY_REQUESTS: dict[str, str] = {
+    "es": "get_es_status",
+    "battery": "get_battery_status",
+    "em": "get_em_status",
+    "pv": "get_pv_status",
+    "mode": "get_es_mode",
+    "device": "get_device_info",
+    "wifi": "get_wifi_status",
+    "ble": "get_ble_status",
+}
+# Where the state of charge is read, by preference.
+SOC_SOURCES: tuple[tuple[str, str], ...] = (("es", "bat_soc"), ("battery", "soc"))
 
 
 def device_key(device: Mapping[str, Any]) -> str | None:
@@ -372,7 +386,6 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         aggregates["total_grid_export"] = aggregates.pop("total_grid_output_energy")
 
         es_fresh = [c.data.get("es", {}) for c in coordinators if c.is_category_fresh("es")]
-        bat_fresh = [c.data.get("battery", {}) for c in coordinators if c.is_category_fresh("battery")]
 
         def es_sum(field: str) -> float | None:
             values = [es.get(field) for es in es_fresh if es.get(field) is not None]
@@ -388,27 +401,26 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         aggregates["total_offgrid_power"] = es_sum("offgrid_power")
 
         # Rated capacity is static: use every device's last valid value.
-        rated_all = [
-            c.sanitizer.last_valid("battery", "rated_capacity") for c in coordinators
-        ]
-        rated_all = [r for r in rated_all if r]
+        rated_all = [c.rated_capacity for c in coordinators if c.rated_capacity]
         aggregates["total_rated_capacity"] = sum(rated_all) if rated_all else None
 
         weighted = [
-            (b.get("soc"), b.get("rated_capacity"), b.get("bat_capacity"))
-            for b in bat_fresh
-            if b.get("soc") is not None and b.get("rated_capacity")
+            (c.soc, c.rated_capacity)
+            for c in coordinators
+            if c.soc is not None and c.rated_capacity
         ]
-        fresh_rated = sum(r for _, r, _ in weighted)
-        if fresh_rated > 0:
-            aggregates["average_soc"] = sum(soc * r for soc, r, _ in weighted) / fresh_rated
-            aggregates["total_available_capacity"] = sum(
-                available_capacity_wh(soc, r) for soc, r, _ in weighted
-            )
-        else:
-            aggregates["average_soc"] = None
-            aggregates["total_available_capacity"] = None
-        remaining = [rem for _, _, rem in weighted if rem is not None]
+        fresh_rated = sum(rated for _, rated in weighted)
+        aggregates["average_soc"] = (
+            sum(soc * rated for soc, rated in weighted) / fresh_rated if weighted else None
+        )
+        available = [c.available_capacity for c in coordinators if c.available_capacity is not None]
+        aggregates["total_available_capacity"] = sum(available) if available else None
+        remaining = [
+            c.data.get("battery", {}).get("bat_capacity")
+            for c in coordinators
+            if c.is_category_fresh("battery")
+        ]
+        remaining = [value for value in remaining if value is not None]
         aggregates["total_remaining_capacity"] = sum(remaining) if remaining else None
         aggregates["fresh_devices"] = len(es_fresh)
         # System entities are available while one battery is reachable.
@@ -520,11 +532,15 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._last_command: dict[str, Any] | None = None
         self._mode_unconfirmed = False  # accepted command not yet read back
         self._last_read_mode: str | None = None
+        self._mode_read_at = float("-inf")  # monotonic time of that read
         # Last cache write of each category (display freshness), and last
         # successful read from the battery (polling schedule): an accepted
         # mode command updates the first only.
         self.category_last_updated: dict[str, float] = {}
         self.category_last_read: dict[str, float] = {}
+        # Last attempt, answered or not (monotonic): order of the reads made
+        # between two polls.
+        self.category_last_attempt: dict[str, float] = {}
         # Time of a pending sync request: every category not read since then
         # is due (in the running poll and the next one).
         self._force_since: float | None = None
@@ -532,7 +548,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._last_scheduled_start: float | None = None
         self._unsub_clock: CALLBACK_TYPE | None = None
         self._stopped = False  # set by async_stop: no poll, task or publication after
-        self._next_poll_at: float | None = None  # next due time of the clock
+        self._unsub_half: CALLBACK_TYPE | None = None  # half-interval timer
+        self._half_read_allowed = False  # by the last poll
+        self._half_read_skipped = False  # by the last poll, mode read instead
         self._clock_started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
         self._category_users: dict[str, int] = {}
@@ -587,9 +605,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """
         return self.scan_interval
 
-    def _tier_period(self, tier: str) -> float:
-        """Effective period of a tier, using the measured cycle length."""
-        return TIER_MULTIPLIERS[tier] * self.poll_period
+    def _category_period(self, category: str) -> float:
+        """Nominal seconds between two reads of a category (its tier)."""
+        return TIER_MULTIPLIERS[CATEGORY_TIERS.get(category, TIER_FAST)] * self.poll_period
 
     @staticmethod
     def _horizon(period: float) -> float:
@@ -602,54 +620,56 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return False
         return time.time() - stamp < self._horizon(period)
 
-    def _category_due(self, category: str, now: float) -> bool:
-        """True when a category must be read in this poll.
+    def _category_due(self, category: str) -> bool:
+        """True when a category must be read.
 
-        Every category not read since a pending sync request is due. The
-        mode is due at every poll from firmware MODE_EVERY_CYCLE_MIN_FIRMWARE
-        on (mode_every_cycle). Otherwise a category is due when its last
-        successful read is older than its tier period: a failed read leaves
-        it due, so it is retried at the next poll. Only reads count: the
-        local state written after an accepted mode command must not postpone
-        ES.GetMode, or a controller commanding every minute would hide a
-        battery leaving the commanded mode by itself.
+        Every category not read since a pending sync request is due.
+        Otherwise a category is due when its last successful read is older
+        than its tier period: a failed read leaves it due. "battery" is due
+        at every poll while ES.GetStatus gives no state of charge (no other
+        source). Only reads count: the local state written after an accepted
+        mode command must not postpone ES.GetMode, or a controller commanding
+        every minute would hide a battery leaving the commanded mode by
+        itself. A read in the future (system clock set back) is due.
         """
         if self._force_since is not None and (
             self.category_last_read.get(category, float("-inf")) <= self._force_since
         ):
             return True
-        if category == "mode" and self.mode_every_cycle:
-            return True
         last = self.category_last_read.get(category)
         if last is None:
             return True
-        nominal = TIER_MULTIPLIERS[CATEGORY_TIERS[category]] * self.scan_interval
-        return now - last >= nominal - self.scan_interval / 2
+        period = self._category_period(category)
+        if category == "battery" and ((self.data or {}).get("es") or {}).get("bat_soc") is None:
+            period = self.scan_interval
+        age = time.time() - last
+        return age < 0 or age >= period - self.scan_interval / 2
 
-    @property
-    def mode_every_cycle(self) -> bool:
-        """ES.GetMode read at every poll: firmware known now (entry, then GetDevice).
+    def _category_enabled(self, category: str) -> bool:
+        """False for a category turned off, not supported or read by no entity."""
+        return {
+            # CT data may come from elsewhere (poll_em option).
+            "em": self.poll_em,
+            # PV.GetStatus only exists on models with a PV input.
+            "pv": device_supports(self.device_model, "pv"),
+            # Resets reported on Venus V148 (jaapp/ha-marstek-local-api#111).
+            "mode": self.poll_mode,
+            "wifi": self.is_category_used("wifi"),
+            "ble": self.is_category_used("ble"),
+        }.get(category, True)
 
-        The poll_mode option disables the mode read altogether.
-        """
-        try:
-            firmware = int(self.firmware_version)
-        except (TypeError, ValueError):
-            return False
-        return self.poll_mode and firmware >= MODE_EVERY_CYCLE_MIN_FIRMWARE
-
-    def seconds_to_next_poll(self) -> float | None:
-        """Seconds until the next due time of this battery's clock (None: no clock)."""
-        if self._next_poll_at is None:
-            return None
-        return self._next_poll_at - time.time()
+    def _due_categories(self) -> Iterator[str]:
+        """Categories to read besides "es", evaluated one at a time."""
+        for category in CATEGORY_TIERS:
+            if category != "es" and self._category_enabled(category) and self._category_due(category):
+                yield category
 
     def force_full_poll(self) -> None:
         """Sync request: every category not read since now is due.
 
         A poll running at that moment reads what it has not read yet; the
-        next one reads the rest (only es/battery, read before the request),
-        so nothing is read twice (ES.GetMode stays rare on firmware 148).
+        next one reads the rest (es, and what was read before the request),
+        so nothing but es is read twice (ES.GetMode stays rare).
         """
         if self._force_since is None:
             self._force_since = time.time()
@@ -678,7 +698,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             return True
         return self._recent(
             self.category_last_updated.get(category),
-            self._tier_period(CATEGORY_TIERS.get(category, TIER_FAST)),
+            self._category_period(category),
         )
 
     @property
@@ -714,6 +734,27 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if self.last_message_timestamp is None:
             return None
         return int(time.time() - self.last_message_timestamp)
+
+    # ---- state of charge ---------------------------------------------------
+
+    @property
+    def soc(self) -> float | None:
+        """State of charge (%): first fresh source having it, None when unknown."""
+        for category, field in SOC_SOURCES:
+            value = ((self.data or {}).get(category) or {}).get(field)
+            if value is not None and self.is_category_fresh(category):
+                return value
+        return None
+
+    @property
+    def rated_capacity(self) -> float | None:
+        """Rated capacity (Wh): static, so its last valid value."""
+        return self.sanitizer.last_valid("battery", "rated_capacity")
+
+    @property
+    def available_capacity(self) -> float | None:
+        """Energy the battery can still store (Wh)."""
+        return available_capacity_wh(self.soc, self.rated_capacity)
 
     # ---- device identity -------------------------------------------------
 
@@ -873,26 +914,50 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if self._publisher is not None:
             self._publisher()
 
-    async def _fetch(
-        self,
-        category: str,
-        request,
-        kwargs: dict[str, Any],
-    ) -> bool:
-        """Run one request and store its processed result. True on success."""
+    async def _fetch(self, category: str, timeout: float | None = None) -> bool | None:
+        """Read one category and store its processed result.
+
+        True: stored. False: answered without usable data (JSON-RPC error).
+        None: no answer.
+        """
+        self.category_last_attempt[category] = time.monotonic()
         try:
-            result = await request(**kwargs)
+            result = await getattr(self.api, CATEGORY_REQUESTS[category])(timeout=timeout)
+        except MarstekResponseError as err:
+            _LOGGER.debug("%s: %s request refused: %s", self.name, category, err)
+            self._answered()
+            return False
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("%s: %s request failed: %s", self.name, category, err)
-            return False
+            return None
+        if result is None:
+            return None
+        self._answered()
         if not result:
             return False
+        try:
+            self._store_read(category, result)
+        except Exception:  # noqa: BLE001  unexpected content
+            _LOGGER.exception("%s: unusable %s answer, keeping old values", self.name, category)
+            return False
+        return True
+
+    def _store_read(self, category: str, result: dict[str, Any]) -> None:
+        """Process and store the answer of one category."""
+        if category == "device":
+            self._store_device_info(result)
+            return
         payload = self._process(category, result)
         if category == "mode":
             self._check_mode_change(payload.get("mode"))
             self._mode_unconfirmed = False
+            self._mode_read_at = time.monotonic()
         self._store_category(category, payload)
-        return True
+
+    async def _async_read_and_publish(self, category: str) -> None:
+        """Read one category outside a poll; published if the battery answered."""
+        if await self._fetch(category) is not None:
+            self._publish()
 
     # ---- mode change tracking --------------------------------------------
 
@@ -902,10 +967,48 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._last_command = {
             "mode": config.get("mode"),
             "monotonic": time.monotonic(),
-            "timestamp": time.time(),
             "power": passive.get("power"),
             "cd_time": passive.get("cd_time"),
         }
+
+    def _command_age(self) -> float | None:
+        """Seconds since the last accepted mode command, None without one."""
+        if self._last_command is None:
+            return None
+        return time.monotonic() - self._last_command["monotonic"]
+
+    def _passive_expired(self) -> bool:
+        """The last command is a Passive one whose duration is over."""
+        command = self._last_command
+        return (
+            command is not None
+            and command["mode"] == MODE_PASSIVE
+            and command["cd_time"] is not None
+            and self._command_age() >= command["cd_time"]
+        )
+
+    def _command_contradicted(self) -> bool:
+        """The battery no longer seems to follow the last command (Passive).
+
+        Its duration is over and the mode was not read since, or the grid
+        power (> 0: discharging, like the command) is not the commanded one.
+        False once the mode read shows that the battery left Passive.
+        """
+        command = self._last_command
+        if command is None or command["mode"] != MODE_PASSIVE:
+            return False
+        if not self._mode_unconfirmed and self._last_read_mode != MODE_PASSIVE:
+            return False
+        if self._passive_expired() and (
+            self._mode_read_at < command["monotonic"] + command["cd_time"]
+        ):
+            return True
+        commanded, measured = command["power"], self.data["es"].get("ongrid_power")
+        if commanded is None or measured is None or self._command_age() <= PASSIVE_CHECK_MIN_AGE:
+            return False
+        if commanded == 0:
+            return abs(measured) > PASSIVE_CHECK_POWER_W
+        return (measured if commanded > 0 else -measured) < PASSIVE_CHECK_POWER_W
 
     def _check_mode_change(self, mode: str | None) -> None:
         """Fire EVENT_MODE_CHANGED when a read mode differs from the last one.
@@ -919,7 +1022,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         if previous is None or previous == mode:
             return
         command = self._last_command
-        since = None if command is None else round(time.monotonic() - command["monotonic"], 1)
+        since = None if command is None else round(self._command_age(), 1)
         # Commanded: the mode of the last accepted command, seen within the
         # window, or at the first read since that command (polls abandoned
         # or a read-back skipped may push that read past the window) as long
@@ -928,20 +1031,10 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             since < MODE_COMMAND_WINDOW
             or (
                 self._mode_unconfirmed
-                and since < self._horizon(self._tier_period(CATEGORY_TIERS["mode"]))
+                and since < self._horizon(self._category_period("mode"))
             )
         )
-        passive_expired = (
-            command is not None
-            and command["mode"] == MODE_PASSIVE
-            and command["cd_time"] is not None
-            and since >= command["cd_time"]
-        )
-        data = self.data or {}
-        es = data.get("es") or {}
-        soc = es.get("bat_soc")
-        if soc is None:
-            soc = (data.get("battery") or {}).get("soc")
+        passive_expired = self._passive_expired()
         self.hass.bus.async_fire(
             EVENT_MODE_CHANGED,
             {
@@ -953,8 +1046,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 "last_command_mode": command["mode"] if command else None,
                 "seconds_since_command": since,
                 "passive_expired": passive_expired,
-                "soc": soc,
-                "ongrid_power": es.get("ongrid_power"),
+                "soc": self.soc,
+                "ongrid_power": ((self.data or {}).get("es") or {}).get("ongrid_power"),
             },
         )
         if not commanded and not passive_expired:
@@ -965,23 +1058,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 command["mode"] if command else None,
             )
 
-    async def _fetch_device_info(self, kwargs: dict[str, Any], log_level: int) -> bool:
-        """Read Marstek.GetDevice (identity and version checks). True on success."""
-        try:
-            device_info = await self.api.get_device_info(**kwargs)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.log(log_level, "%s: failed to get device info: %s", self.name, err)
-            return False
-        if not device_info:
-            return False
-        self._store_device_info(device_info)
-        return True
-
     async def async_poll_mode(self) -> None:
         """Read the operating mode now (after a mode change) and publish it."""
-        if await self._fetch("mode", self.api.get_es_mode, {}):
-            self._answered()
-            self._publish()
+        await self._async_read_and_publish("mode")
 
     def schedule_mode_read_back(self, commanded_mode: str | None) -> None:
         """Read the mode back in the background, without waiting for it.
@@ -989,22 +1068,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         Skipped when the battery was last read in the commanded mode: right
         after the command the read-back could only confirm it (no event),
         and ES.GetMode must stay rare (resets reported on Venus V148). A
-        Passive command repeated every minute then costs no read; the
-        periodic poll, scheduled on real reads, still shows a battery that
-        left the mode by itself. Never with the poll_mode option off: the
-        mode is then never read.
+        Passive command repeated every minute then costs no read; a battery
+        leaving the mode by itself is still seen by the periodic read and by
+        the power check of each poll (_command_contradicted). Never with the
+        poll_mode option off: the mode is then never read.
         """
         if not self.poll_mode:
             return
         if commanded_mode is not None and commanded_mode == self._last_read_mode:
             _LOGGER.debug(
                 "%s: no read-back, mode %s already read", self.name, commanded_mode,
-            )
-            return
-        next_poll = self.seconds_to_next_poll()
-        if self.mode_every_cycle and next_poll is not None and next_poll < MODE_READ_BACK_MIN_DELAY:
-            _LOGGER.debug(
-                "%s: no read-back, the poll in %.0f s reads the mode", self.name, next_poll,
             )
             return
         self._async_spawn(self.async_poll_mode(), "mode read-back")
@@ -1096,9 +1169,52 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     @callback
     def _async_on_clock(self, _now: Any) -> None:
-        """Due time of the clock (or its start): poll, skipped by async_poll if one still runs."""
-        self._next_poll_at = time.time() + self.scan_interval
+        """Due time of the clock (or its start): poll, then one read half-way.
+
+        async_poll skips the due time if a poll still runs.
+        """
+        self._half_read_allowed = False  # until this poll gets an answer
+        self._cancel_half_timer()
+        self._unsub_half = async_call_later(
+            self.hass,
+            self.scan_interval / 2,
+            HassJob(self._async_on_half_interval, cancel_on_shutdown=True),
+        )
         self._async_spawn(self._async_poll_and_publish(scheduled=True), "poll")
+
+    @callback
+    def _async_on_half_interval(self, _now: Any) -> None:
+        """Half-way between two due times of the clock."""
+        self._unsub_half = None
+        self._async_spawn(self._async_half_read(), "half-interval read")
+
+    @callback
+    def _cancel_half_timer(self) -> None:
+        if self._unsub_half is not None:
+            self._unsub_half()
+            self._unsub_half = None
+
+    async def _async_half_read(self) -> None:
+        """Read at most one due category: the one attempted the longest ago.
+
+        By attempt, not by success: a category that always fails must not
+        starve the others. Nothing is sent when the last poll got no answer
+        or read the mode instead, nor during a poll or a battery outage.
+        """
+        if (
+            not self._half_read_allowed
+            or self.api.breaker_tripped
+            or self._poll_lock.locked()
+        ):
+            return
+        async with self._poll_lock:
+            category = min(
+                self._due_categories(),
+                key=lambda name: self.category_last_attempt.get(name, float("-inf")),
+                default=None,
+            )
+            if category is not None:
+                await self._async_read_and_publish(category)
 
     def _async_spawn(self, coro: Any, what: str) -> asyncio.Task | None:
         """Background task of this battery (poll, sync, read-back).
@@ -1115,12 +1231,12 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         return task
 
     async def async_stop(self) -> None:
-        """Stop the clock and cancel running polls (entry unload)."""
+        """Stop the clock and its timer, cancel running polls (entry unload)."""
         self._stopped = True
         if self._unsub_clock is not None:
             self._unsub_clock()
             self._unsub_clock = None
-            self._next_poll_at = None
+        self._cancel_half_timer()
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -1145,12 +1261,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         open (nothing read, freshness evaluated again); not when the poll
         did not run (another one running, entry unloaded).
         """
-        try:
-            ran = await self.async_poll(scheduled=scheduled, wait=wait)
-        except Exception as err:  # noqa: BLE001  first poll without answer
-            _LOGGER.warning("%s: poll failed: %s", self.name, err)
-            ran = True
-        if ran is not None:
+        if await self.async_poll(scheduled=scheduled, wait=wait) is not None:
             self._publish()
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -1164,14 +1275,13 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         return self.data
 
     async def async_poll(self, *, scheduled: bool = False, wait: bool = False) -> bool | None:
-        """Poll this battery once: the only way its data is read.
+        """Poll this battery once (see _read_categories).
 
         True: polled. False: circuit breaker open, nothing read (it lets one
         probe through every probe interval). None: not run, because another
         poll of this battery is running (two polls never overlap; with
         ``wait`` this one runs after it) or the entry is unloaded.
-        ``scheduled``: due time of the clock (measured cadence). Publishes
-        nothing.
+        ``scheduled``: due time of the clock. Publishes nothing.
         """
         if not self.api.is_available:
             _LOGGER.debug(
@@ -1190,106 +1300,80 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             self.data = await self._poll(scheduled)
         return True
 
-    async def _poll(self, scheduled: bool = False) -> dict[str, Any]:
-        """Fetch data from the API with time-based polling tiers.
+    async def _poll(self, scheduled: bool) -> dict[str, Any]:
+        """Read what this poll must read, then update the diagnostics.
 
         Inter-command spacing is handled by MarstekUDPClient's request_delay
         and its lock guarantees one command in flight per battery.
         """
-        # Not "self.data is None": a mode change may fill the cache first.
-        is_first_update = self.update_count == 0
-        try:
-            now = time.time()
-            if scheduled:
-                # Real cadence, start to start of the clock's polls (a
-                # skipped due time shows); other polls (sync) do not count.
-                if self._last_scheduled_start is not None:
-                    measured = now - self._last_scheduled_start
-                    self._actual_interval = (
-                        measured if self._actual_interval is None
-                        else 0.8 * self._actual_interval + 0.2 * measured
-                    )
-                self._last_scheduled_start = now
-            self._last_update_start = now
-
-            successes = 0
-
-            def kwargs() -> dict[str, Any]:
-                """Short timeout and single attempt until the battery answers once."""
-                if is_first_update and not successes:
-                    return {"timeout": FIRST_POLL_TIMEOUT}  # one window (COMMAND_MAX_ATTEMPTS)
-                return {}
-
-            if is_first_update:
-                successes += await self._fetch_device_info(kwargs(), logging.WARNING)
-
-            # Fast tier, every cycle: energy system, then battery. When
-            # ES.GetStatus gets no answer (after its attempts) the battery is
-            # not answering: the rest of this poll is abandoned.
-            es_read = await self._fetch("es", self.api.get_es_status, kwargs())
-            successes += es_read
-            if not es_read:
-                _LOGGER.debug("%s: no ES.GetStatus answer, rest of the poll abandoned", self.name)
-            else:
-                successes += await self._fetch("battery", self.api.get_battery_status, kwargs())
-
-                # Medium tier, each category when due.
-                for category, request, enabled in (
-                    # EM.GetStatus can be disabled when CT data comes from
-                    # elsewhere (poll_em option).
-                    ("em", self.api.get_em_status, self.poll_em),
-                    # PV.GetStatus only exists on models with a PV input.
-                    ("pv", self.api.get_pv_status, device_supports(self.device_model, "pv")),
-                    # ES.GetMode polling may be disabled (resets reported on
-                    # Venus V148, jaapp/ha-marstek-local-api#111).
-                    ("mode", self.api.get_es_mode, self.poll_mode),
-                ):
-                    if enabled and self._category_due(category, now):
-                        successes += await self._fetch(category, request, kwargs())
-
-                # Slow tier, each category when due; wifi/ble only when used.
-                if not is_first_update and self._category_due("device", now):
-                    successes += await self._fetch_device_info(kwargs(), logging.DEBUG)
-                for category, request in (
-                    ("wifi", self.api.get_wifi_status),
-                    ("ble", self.api.get_ble_status),
-                ):
-                    if self.is_category_used(category) and self._category_due(category, now):
-                        successes += await self._fetch(category, request, kwargs())
-
-            if self._force_since is not None and now >= self._force_since:
-                # This poll started after the sync request: everything was read.
-                self._force_since = None
-            self.update_count += 1
-            if successes:
-                self._answered()
-            elif is_first_update:
-                _LOGGER.warning(
-                    "First update did not receive any data from device; "
-                    "continuing setup and retrying in background"
+        now = time.time()
+        if scheduled:
+            # Real cadence, start to start of the clock's polls (a
+            # skipped due time shows); other polls (sync) do not count.
+            if self._last_scheduled_start is not None:
+                measured = now - self._last_scheduled_start
+                self._actual_interval = (
+                    measured if self._actual_interval is None
+                    else 0.8 * self._actual_interval + 0.2 * measured
                 )
+            self._last_scheduled_start = now
+        self._last_update_start = now
 
-            diagnostic_data = {
-                "target_interval": self.scan_interval,
-                "actual_interval": self._actual_interval,
-                "rejected_values": dict(self.sanitizer.rejected),
-                "counter_resets_accepted": dict(self.sanitizer.resets_accepted),
-            }
-            diagnostic_data.update(_command_diagnostics("es", self.api.get_command_stats(METHOD_ES_STATUS)))
-            diagnostic_data.update(_command_diagnostics("bat", self.api.get_command_stats(METHOD_BATTERY_STATUS)))
-            self._store_category("_diagnostic", diagnostic_data, read=False)
-            return self.data
+        # Not "self.data is None": a mode change may fill the cache first.
+        first = self.update_count == 0
+        sync_request = self._force_since
+        await self._read_categories(first, scheduled)
+        if self._force_since == sync_request:
+            self._force_since = None  # request made before this poll: served
+        self.update_count += 1
+        if first and not self.answered_since_start:
+            _LOGGER.warning(
+                "%s: no answer to the first poll, retrying in background", self.name,
+            )
 
-        except MarstekAPIError as err:
-            if is_first_update:
-                raise UpdateFailed(f"Error communicating with API: {err}") from err
-            _LOGGER.warning("API error during update, keeping old values: %s", err)
-            return self.data if self.data else {}
-        except Exception as err:
-            if is_first_update:
-                raise UpdateFailed(f"Unexpected error: {err}") from err
-            _LOGGER.error("Unexpected error during update, keeping old values: %s", err, exc_info=True)
-            return self.data if self.data else {}
+        diagnostic_data = {
+            "target_interval": self.scan_interval,
+            "actual_interval": self._actual_interval,
+            "rejected_values": dict(self.sanitizer.rejected),
+            "counter_resets_accepted": dict(self.sanitizer.resets_accepted),
+        }
+        diagnostic_data.update(_command_diagnostics("es", self.api.get_command_stats(METHOD_ES_STATUS)))
+        diagnostic_data.update(_command_diagnostics("bat", self.api.get_command_stats(METHOD_BATTERY_STATUS)))
+        self._store_category("_diagnostic", diagnostic_data, read=False)
+        return self.data
+
+    async def _read_categories(self, first: bool, scheduled: bool) -> None:
+        """Requests of one poll, abandoned at the first one left unanswered.
+
+        Clock polls read "es" only, the battery freezing after a burst of
+        requests: the rest is read one by one between two polls
+        (_async_half_read). The first poll and the requested ones (sync,
+        update_entity) read every due category in a burst.
+        """
+        self._half_read_allowed = False
+        # One short window until the battery answers once.
+        timeout = FIRST_POLL_TIMEOUT if first and not self.answered_since_start else None
+        # Identity first: the scaling of the values depends on it.
+        if first and await self._fetch("device", timeout) is None:
+            return
+        es_read = await self._fetch("es")
+        if es_read is None:
+            return
+        contradicted = bool(es_read) and self.poll_mode and self._command_contradicted()
+        # The mode read replaces the half-interval one, but never twice in a
+        # row: a lasting contradiction (full battery told to charge) must not
+        # starve the other categories.
+        self._half_read_skipped = contradicted and not self._half_read_skipped
+        self._half_read_allowed = not self._half_read_skipped
+        if contradicted and await self._fetch("mode") is None:
+            return
+        if scheduled and not first and self._force_since is None:
+            return
+        for category in self._due_categories():
+            if (category == "device" and first) or (category == "mode" and contradicted):
+                continue  # just read
+            if await self._fetch(category) is None:
+                return
 
 
 def _command_diagnostics(prefix: str, stats: dict[str, Any] | None) -> dict[str, Any]:

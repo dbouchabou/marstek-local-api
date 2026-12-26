@@ -11,17 +11,17 @@ async def test_failed_category_is_read_again_next_cycle(hass):
     api.values["em"] = None  # no answer
     c = make(hass, api)
     await run(c)
-    assert api.calls == ["device", "es", "bat", "em", "mode"]
+    assert api.calls == ["device", "es", "bat", "em"]  # silence: burst abandoned
     api.calls.clear()
     api.values["em"] = {"a_power": 50}
     age(c, 120)
     await run(c)
-    # em failed: read again; mode succeeded: not due before 9 minutes.
-    assert api.calls == ["es", "bat", "em"]
+    # em failed, mode not reached: read now; bat not due before 9 minutes.
+    assert api.calls == ["es", "em", "mode"]
     api.calls.clear()
     age(c, 120)
     await run(c)
-    assert api.calls == ["es", "bat"]
+    assert api.calls == ["es"]
 
 
 async def test_device_due_after_slow_period(hass):
@@ -29,7 +29,7 @@ async def test_device_due_after_slow_period(hass):
     c = make(hass, api)
     await run(c)
     api.calls.clear()
-    age(c, 1140)  # 19 min: slow threshold is 20 min - 1 min
+    age(c, 3540)  # 59 min: slow threshold is 60 min - 1 min
     await run(c)
     assert api.calls == ["es", "bat", "em", "mode", "device"]
 
@@ -45,14 +45,14 @@ async def test_force_full_poll(hass):
     assert api.calls == ["es", "bat", "em", "mode", "device", "wifi"]
     api.calls.clear()
     await run(c)  # flag cleared at the end of the forced poll
-    assert api.calls == ["es", "bat"]
+    assert api.calls == ["es"]
 
 
 async def test_wifi_ble_only_read_when_used(hass):
     api = FakeApi()
     c = make(hass, api)
     await run(c)
-    age(c, 1200)
+    age(c, 3600)
     api.calls.clear()
     await run(c)
     assert "wifi" not in api.calls and "ble" not in api.calls
@@ -60,7 +60,7 @@ async def test_wifi_ble_only_read_when_used(hass):
     age(c, 120)
     api.calls.clear()
     await run(c)
-    assert api.calls == ["es", "bat", "ble"]  # read at once, not 20 min later
+    assert api.calls == ["es", "ble"]  # read at once, not 60 min later
     c.unregister_category_use("ble")
     c.category_last_read.pop("ble")
     api.calls.clear()
@@ -132,7 +132,7 @@ async def test_read_back_only_when_mode_changes(hass):
 async def test_sync_during_a_poll_completes_that_poll(hass):
     """request_data_sync while a poll waits: the rest of that poll reads every
     category; the next poll reads only what was read before the request
-    (es, battery), so ES.GetMode is not read twice."""
+    (es), so ES.GetMode is not read twice."""
     api = FakeApi()
     c = make(hass, api)
     await run(c)
@@ -147,10 +147,10 @@ async def test_sync_during_a_poll_completes_that_poll(hass):
     assert api.calls == ["es", "bat", "em", "mode", "device"]
     api.calls.clear()
     await run(c)
-    assert api.calls == ["es", "bat"]
+    assert api.calls == ["es"]
     api.calls.clear()
     await run(c)  # request served: back to the tiers
-    assert api.calls == ["es", "bat"] and c._force_since is None
+    assert api.calls == ["es"] and c._force_since is None
 
 
 async def test_refresh_skipped_during_a_poll_publishes_nothing(hass):
@@ -188,4 +188,4 @@ async def test_async_sync_during_a_poll(hass):
     await asyncio.sleep(0)
     gate.set()
     await asyncio.gather(poll, sync)
-    assert api.calls == ["es", "bat", "em", "mode", "device", "es", "bat"]
+    assert api.calls == ["es", "bat", "em", "mode", "device", "es"]

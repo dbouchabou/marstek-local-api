@@ -32,13 +32,13 @@ async def test_tiers_are_time_based_and_out_of_cycle_refresh_does_not_shift(hass
     c = make(hass, api)
     await run(c)
     api.calls.clear()
-    # 1 min later (out of cycle): only fast tier
+    # 1 min later (out of cycle): only the fast tier
     c.category_last_read = {k: v - 60 for k, v in c.category_last_read.items()}
     await run(c)
-    assert api.calls == ["es", "bat"]
+    assert api.calls == ["es"]
     api.calls.clear()
     # 9.5 min after medium: medium due again (540 s threshold for 600 s)
-    for category in ("em", "mode"):
+    for category in ("battery", "em", "mode"):
         c.category_last_read[category] -= 500
     await run(c)
     assert api.calls == ["es", "bat", "em", "mode"]
@@ -66,6 +66,7 @@ async def test_spike_filtered_in_coordinator(hass):
     await run(c)
     api.es = {**ES, "total_grid_input_energy": 42949674060834, "ongrid_power": 4294967295226}
     api.bat = {**BAT, "bat_temp": 53689047632}
+    c.force_full_poll()  # Bat.GetStatus is in the medium tier
     data = await run(c)
     assert data["es"]["total_grid_input_energy"] == 2000
     assert data["es"]["ongrid_power"] == 312
