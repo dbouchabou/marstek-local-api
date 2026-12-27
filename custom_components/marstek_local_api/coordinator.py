@@ -590,6 +590,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._last_contradiction: str | None = None  # at the last ES.GetStatus
         self._clock_started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
+        self._read_back: asyncio.Task | None = None  # last mode read-back
         self._category_users: dict[str, int] = {}
 
         options = config_entry.options if config_entry is not None else {}
@@ -1151,7 +1152,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 "%s: no read-back, mode %s already read", self.name, commanded_mode,
             )
             return
-        self._async_spawn(self.async_poll_mode(), "mode read-back")
+        self._read_mode_back()
+
+    def _read_mode_back(self) -> None:
+        """One read-back at a time: the pending one also shows what came since.
+
+        A battery waking up may answer many failed orders at once: one read
+        each would delay the next order for minutes.
+        """
+        if self._read_back is None or self._read_back.done():
+            self._read_back = self._async_spawn(self.async_poll_mode(), "mode read-back")
 
     def _refused(self, target: Any, mode: str | None, detail: str = "") -> None:
         """The battery answered but refused the mode: reachable, then raise."""
@@ -1219,7 +1229,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._publish()
         if not applied or not self.poll_mode:
             return
-        self._async_spawn(self.async_poll_mode(), "read-back after a late answer")
+        self._read_mode_back()
 
     @callback
     def async_start(self) -> None:

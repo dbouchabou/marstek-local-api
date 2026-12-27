@@ -65,6 +65,7 @@
 - Un même ordre répété garde la date du premier pour le contrôle de la puissance (C5) : répété chaque minute, il masquait la contradiction.
 - Une lecture du mode sans succès ne fait sauter qu'une lecture à mi-intervalle.
 - Ordre abandonné 27 s après l'appel, attente d'une lecture comprise : jamais appliqué après les 30 s d'un client HTTP.
+- Une seule relecture du mode en attente : une batterie qui se réveille et répond à dix ordres d'un coup n'en provoque plus dix, qui bloquaient l'ordre suivant.
 - Compteur accepté un peu plus bas (moins de 10 %) : nouvelle base, rien d'ajouté au total du système (avant : toute sa valeur).
 - Batterie injoignable exclue des moyennes et capacités du système.
 - Mode inconnu (redémarrage, panne) relu en premier, une fois par période.

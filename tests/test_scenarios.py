@@ -78,6 +78,49 @@ def test_order_never_applied_after_the_caller_gave_up(tmp_path, monkeypatch):
     scenario(tmp_path, monkeypatch, run)
 
 
+def test_order_accepted_when_a_battery_wakes_up(tmp_path, monkeypatch):
+    """Frames kept by a frozen battery are all answered at once: one read-back."""
+    async def run(loop, hass, entry, batteries):
+        battery, c = batteries[0], coords(entry)[0]
+        await asyncio.sleep(400)
+        battery.queue, battery.frozen_until = True, loop.time() + 1200
+        while loop.time() < battery.frozen_until - 30:
+            with pytest.raises(HomeAssistantError):
+                await c.async_set_mode(passive(-2500))
+            await asyncio.sleep(40)
+        await asyncio.sleep(battery.frozen_until + 2 - loop.time())
+        before, start = len(battery.frames), loop.time()
+        await c.async_set_mode(passive(0))
+        assert loop.time() - start < 15
+        await asyncio.sleep(60)
+        assert _requests(battery, before).get("ES.GetMode", 0) <= 3
+        assert battery.power == 0 and c.data["mode"]["mode"] == "Passive"
+    scenario(tmp_path, monkeypatch, run)
+
+
+def test_answer_during_the_last_pause_is_not_lost(tmp_path, monkeypatch):
+    """Order given up at 27 s, answered between its first window and that time."""
+    async def run(loop, hass, entry, batteries):
+        battery, c = batteries[0], coords(entry)[0]
+        battery.queue = True
+        for tenth in range(240, 280, 2):
+            await asyncio.sleep(400)
+            t0 = loop.time()
+            battery.frozen_until = t0 + tenth / 10
+            c.api._last_command_at = t0
+            read = asyncio.ensure_future(c._fetch("em"))
+            await asyncio.sleep(0.5)
+            late = []
+            c.api.on_late_set_mode = lambda *args: late.append(args)
+            try:
+                await c.async_set_mode(passive(-2500))
+            except HomeAssistantError:
+                await asyncio.sleep(10)
+                assert late, tenth  # at least known as a late answer
+            await read
+    scenario(tmp_path, monkeypatch, run)
+
+
 def test_failed_orders_do_not_block_the_recovery_probe(tmp_path, monkeypatch):
     async def run(loop, hass, entry, batteries):
         battery, c = batteries[0], coords(entry)[0]

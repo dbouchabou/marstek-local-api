@@ -627,7 +627,7 @@ class MarstekUDPClient:
             first_sent: float | None = None
             frames = 0
             for attempt in range(1, attempt_limit + 1):
-                if _now() >= give_up_at:
+                if _now() >= give_up_at and not response_event.is_set():
                     break
                 deadline = min(_now() + window, give_up_at)
                 window_frames = 0

@@ -33,7 +33,7 @@ Spécification : `docs/lot3-charge-reduite.md`.
 - Horloge système reculée : les lectures continuent.
 
 - Relecture indépendante : ordre répété chaque minute qui masquait une batterie hors commande ; ordre
-  appliqué après 30 s (abandonné à 27 s) ; total du système augmenté de tout le compteur d'une batterie
+  appliqué après 30 s (abandonné à 27 s) ; ordres bloqués au réveil d'une batterie par une rafale de relectures du mode ; total du système augmenté de tout le compteur d'une batterie
   revenue 1 Wh en arrière ; batterie muette gardée dans les moyennes du système ; compteurs effacés si
   leur fichier était illisible ; lectures bloquées par un mode sans réponse ; sonde de reprise repoussée
   par des ordres sans réponse ; « CT connected » et « Bluetooth connected » inconnus si la donnée manque ;
