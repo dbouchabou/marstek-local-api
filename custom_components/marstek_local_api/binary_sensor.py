@@ -24,6 +24,12 @@ class MarstekBinarySensorEntityDescription(
     """Describes a Marstek binary sensor."""
 
 
+def _is(data: dict, category: str, field: str, expected: object) -> bool | None:
+    """Whether a field has the expected value, None when it is missing."""
+    value = data.get(category, {}).get(field)
+    return None if value is None else value == expected
+
+
 BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
     # Battery charging/discharging flags
     MarstekBinarySensorEntityDescription(
@@ -46,7 +52,7 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
         entity_category=EntityCategory.DIAGNOSTIC,
         entity_registry_enabled_default=False,
-        value_fn=lambda data: data.get("ble", {}).get("state") == BLE_STATE_CONNECT,
+        value_fn=lambda data: _is(data, "ble", "state", BLE_STATE_CONNECT),
         category="ble",
     ),
     # CT connection
@@ -54,7 +60,7 @@ BINARY_SENSOR_TYPES: tuple[MarstekBinarySensorEntityDescription, ...] = (
         key="ct_connected",
         name="CT connected",
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
-        value_fn=lambda data: data.get("em", {}).get("ct_state") == CT_STATE_CONNECTED,
+        value_fn=lambda data: _is(data, "em", "ct_state", CT_STATE_CONNECTED),
         category="em",
     ),
     # Battery answering (lot 2, function D); itself always available.

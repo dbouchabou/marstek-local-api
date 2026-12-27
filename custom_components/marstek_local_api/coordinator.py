@@ -282,6 +282,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         )
         self._store = counters_store(hass, config_entry.entry_id)
         self._save_pending = False
+        self._loaded = False  # counters read: a failed read must not erase them
         self._closed = False  # set by async_close: nothing published or saved after
         self._scan_interval = scan_interval
 
@@ -294,6 +295,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         entities: its next command opens the socket (send_command).
         """
         stored = (await self._store.async_load()) or {}
+        self._loaded = True
         self.system_counters.load_state(stored.get("system"))
 
         connected = False
@@ -364,7 +366,8 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 _LOGGER.warning("Error disconnecting device API: %s", err)
         self._closed = True
         try:
-            await self._store.async_save(self._data_to_save())
+            if self._loaded:
+                await self._store.async_save(self._data_to_save())
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Error saving energy counters: %s", err)
         try:
@@ -435,6 +438,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         rated_all = [c.rated_capacity for c in coordinators if c.rated_capacity]
         aggregates["total_rated_capacity"] = sum(rated_all) if rated_all else None
 
+        coordinators = [c for c in coordinators if c.is_reachable]
         weighted = [
             (c.soc, c.rated_capacity)
             for c in coordinators
@@ -583,6 +587,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._half_read_allowed = False  # by the last poll
         # Contradiction with the command for which the mode was already read.
         self._checked_contradiction: str | None = None
+        self._last_contradiction: str | None = None  # at the last ES.GetStatus
         self._clock_started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
         self._category_users: dict[str, int] = {}
@@ -651,7 +656,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         """True while ``stamp`` is younger than the staleness horizon of ``period``."""
         if stamp is None:
             return False
-        return time.time() - stamp < self._horizon(period)
+        # Older than a clock correction can explain: the system clock was set back.
+        return -self.scan_interval < time.time() - stamp < self._horizon(period)
 
     def _category_due(self, category: str) -> bool:
         """True when a category must be read.
@@ -696,6 +702,20 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         for category in CATEGORY_TIERS:
             if category != "es" and self._category_enabled(category) and self._category_due(category):
                 yield category
+
+    def _read_priority(self, category: str) -> tuple[bool, float]:
+        """Order of the half-interval reads: the smallest is read first.
+
+        An unknown mode (restart, outage) comes first, once per period: a
+        mode never answered must not starve the others.
+        """
+        attempt = self.category_last_attempt.get(category, float("-inf"))
+        urgent = (
+            category == "mode"
+            and not self.is_category_fresh(category)
+            and time.monotonic() - attempt >= self._category_period(category)
+        )
+        return not urgent, attempt
 
     def force_full_poll(self) -> None:
         """Sync request: every category not read since now is due.
@@ -772,11 +792,15 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
 
     @property
     def soc(self) -> float | None:
-        """State of charge (%): first fresh source having it, None when unknown."""
+        """State of charge (%): first source having it, None unless fresh.
+
+        No fallback on "battery" when "es" is too old: read less often, it
+        would give an even older value.
+        """
         for category, field in SOC_SOURCES:
             value = ((self.data or {}).get(category) or {}).get(field)
-            if value is not None and self.is_category_fresh(category):
-                return value
+            if value is not None:
+                return value if self.is_category_fresh(category) else None
         return None
 
     @property
@@ -997,9 +1021,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     def _remember_command(self, config: dict[str, Any]) -> None:
         """Keep the last accepted mode command (see _check_mode_change)."""
         passive = config.get("passive_cfg") or {}
+        now = time.monotonic()
+        previous = self._last_command
+        repeated = previous is not None and (
+            (previous["mode"], previous["power"]) == (config.get("mode"), passive.get("power"))
+        )
         self._last_command = {
             "mode": config.get("mode"),
-            "monotonic": time.monotonic(),
+            "monotonic": now,
+            # The same order repeated every minute keeps the date of the first.
+            "since": previous["since"] if repeated else now,
             "power": passive.get("power"),
             "cd_time": passive.get("cd_time"),
         }
@@ -1038,7 +1069,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         ):
             return "expired"
         commanded, measured = command["power"], self.data["es"].get("ongrid_power")
-        if commanded is None or measured is None or self._command_age() <= PASSIVE_CHECK_MIN_AGE:
+        if commanded is None or measured is None:
+            return None
+        if time.monotonic() - command["since"] <= PASSIVE_CHECK_MIN_AGE:
             return None
         if commanded == 0:
             return "active" if abs(measured) > PASSIVE_CHECK_POWER_W else None
@@ -1246,11 +1279,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         ):
             return
         async with self._poll_lock:
-            category = min(
-                self._due_categories(),
-                key=lambda name: self.category_last_attempt.get(name, float("-inf")),
-                default=None,
-            )
+            category = min(self._due_categories(), key=self._read_priority, default=None)
             if category is not None:
                 await self._async_read_and_publish(category)
 
@@ -1405,7 +1434,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         contradicted = contradiction is not None and not (known and contradiction == "idle")
         # That read replaces the half-interval one the first time only: a
         # lasting contradiction must not starve the other categories.
-        self._half_read_allowed = known or not contradicted
+        self._half_read_allowed = not contradicted or contradiction == self._last_contradiction
+        self._last_contradiction = contradiction
         if contradicted:
             mode_read = await self._fetch("mode")
             if mode_read is None:

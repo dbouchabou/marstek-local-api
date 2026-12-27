@@ -32,7 +32,16 @@ Spécification : `docs/lot3-charge-reduite.md`.
 - Renommer une batterie : nom dans son propre champ, plus effacé par le modèle annoncé.
 - Horloge système reculée : les lectures continuent.
 
+- Relecture indépendante : ordre répété chaque minute qui masquait une batterie hors commande ; ordre
+  appliqué après 30 s (abandonné à 27 s) ; total du système augmenté de tout le compteur d'une batterie
+  revenue 1 Wh en arrière ; batterie muette gardée dans les moyennes du système ; compteurs effacés si
+  leur fichier était illisible ; lectures bloquées par un mode sans réponse ; sonde de reprise repoussée
+  par des ordres sans réponse ; « CT connected » et « Bluetooth connected » inconnus si la donnée manque ;
+  « Power » n'affiche plus −0.
+
 ### Ajouté
+- Simulation d'une journée (trois batteries, pertes, silences, ordres, rechargements) dans les tests.
+- Version 1.3.0 dans le manifest, liens vers ce dépôt.
 - Suppression du fichier des compteurs avec l'entrée ; suppression possible d'un appareil qui n'est plus
   une batterie configurée ni le système.
 

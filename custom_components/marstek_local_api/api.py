@@ -41,6 +41,7 @@ from .const import (
     COMMAND_MAX_ATTEMPTS,
     COMMAND_TIMEOUT,
     DEFAULT_MAX_FAILURES,
+    WRITE_COMMAND_GIVE_UP,
     WRITE_COMMAND_MAX_ATTEMPTS,
     WRITE_COMMAND_TIMEOUT,
     DEFAULT_PORT,
@@ -237,7 +238,9 @@ class MarstekUDPClient:
         self.failures_before_unavailable = max(0, failures_before_unavailable)
         self._consecutive_failures = 0
         self._tripped_at: float | None = None
-        self._probe_interval: float = 60.0  # seconds between recovery probes
+        # Counted from the end of the failed probe: shorter than a 60 s scan
+        # interval, or one due time out of two would be skipped.
+        self._probe_interval: float = 45.0
 
     @property
     def is_available(self) -> bool:
@@ -304,14 +307,15 @@ class MarstekUDPClient:
                 "Circuit breaker closed: %s recovered after probe", self.host,
             )
 
-    def _on_command_failure(self) -> None:
+    def _on_command_failure(self, method: str) -> None:
         """Update breaker state after a failed command.
 
         Increments the failure counter. If the threshold is reached for the
         first time, records ``_tripped_at`` to start the probe-interval timer.
         If we were in half-open (already tripped) and this is a failed probe,
         we reset ``_tripped_at`` to "now" so the next probe waits another full
-        interval — avoiding hammering a still-broken battery.
+        interval — avoiding hammering a still-broken battery. A failed mode
+        change does not postpone the probe: repeated orders would block it.
         """
         if self.failures_before_unavailable <= 0:
             return  # Breaker disabled, nothing to track
@@ -332,6 +336,8 @@ class MarstekUDPClient:
                     "Probe failed for %s (%d total failures), retrying in %.0fs",
                     self.host, self._consecutive_failures, self._probe_interval,
                 )
+                if method == METHOD_ES_SET_MODE:
+                    return
             self._tripped_at = now
 
     async def connect(self) -> None:
@@ -524,13 +530,16 @@ class MarstekUDPClient:
         timeout: float | None = None,
         max_attempts: int | None = None,
         resend_interval: float | None = None,
+        give_up_after: float | None = None,
     ) -> dict | None:
         """Send a JSON-RPC command and wait for the matching response.
 
         Serialized via the client's lock — only one command in flight per
         battery at a time. ``timeout``: length of one window; ``max_attempts``:
-        number of windows. Honors ``request_delay`` and RESEND_INTERVAL for
-        pacing. Updates the circuit breaker counters.
+        number of windows. ``give_up_after``: seconds from this call after
+        which nothing more is sent, waiting for the lock included. Honors
+        ``request_delay`` and RESEND_INTERVAL for pacing. Updates the circuit
+        breaker counters.
         """
         # Fail fast, without waiting for the lock or opening a socket, once
         # the entry is unloaded (pending read-back, late poll).
@@ -541,28 +550,34 @@ class MarstekUDPClient:
         window = timeout if timeout is not None else COMMAND_TIMEOUT
         attempt_limit = max_attempts if max_attempts is not None else COMMAND_MAX_ATTEMPTS
 
+        give_up_at = float("inf") if give_up_after is None else _now() + give_up_after
+
         async with self._command_lock:
             # Under the lock: after a lost socket, concurrent commands (poll,
             # mode change, read-back) must not each open one.
             if not self._connected:
                 await self.connect()
             await self._pace(method)
+            if _now() >= give_up_at:  # nothing sent: not a battery failure
+                raise MarstekAPIError(
+                    f"{method} not sent to {self.host}: busy for {give_up_after:.0f} s"
+                )
 
             try:
                 result = await self._send_command_locked(
-                    method, params, window, attempt_limit, resend_interval,
+                    method, params, window, attempt_limit, resend_interval, give_up_at,
                 )
                 if result is not None:
                     self._on_command_answered()
                 else:
-                    self._on_command_failure()
+                    self._on_command_failure(method)
                 return result
             except MarstekResponseError:  # an error answer: the battery answers
                 self._on_command_answered()
                 raise
             except Exception:
                 if not self._closed:  # unloaded meanwhile: not a battery failure
-                    self._on_command_failure()
+                    self._on_command_failure(method)
                 raise
             finally:
                 self._last_command_at = _now()
@@ -574,6 +589,7 @@ class MarstekUDPClient:
         window: float,
         attempt_limit: int,
         resend_interval: float | None = None,
+        give_up_at: float = float("inf"),
     ) -> dict | None:
         """Windows of resends of one frame. Must be called with the lock held.
 
@@ -611,7 +627,9 @@ class MarstekUDPClient:
             first_sent: float | None = None
             frames = 0
             for attempt in range(1, attempt_limit + 1):
-                deadline = _now() + window
+                if _now() >= give_up_at:
+                    break
+                deadline = min(_now() + window, give_up_at)
                 window_frames = 0
                 try:
                     while True:
@@ -631,7 +649,7 @@ class MarstekUDPClient:
                         remaining = deadline - _now()
                         if await _wait(response_event, min(resend_interval or RESEND_INTERVAL, remaining)):
                             break
-                        if _now() >= deadline:
+                        if _now() >= deadline and not response_event.is_set():
                             raise TimeoutError
                     resends = max(0, window_frames - 1)
                     if (error := _error_of(response_data)) is not None:
@@ -927,11 +945,12 @@ class MarstekUDPClient:
             timeout=WRITE_COMMAND_TIMEOUT,
             max_attempts=windows,
             resend_interval=resend_interval,
+            give_up_after=WRITE_COMMAND_GIVE_UP,
         )
         if result is None:
             raise MarstekAPIError(
                 f"No answer from {self.host} to {METHOD_ES_SET_MODE} "
-                f"after {windows} window(s) of {WRITE_COMMAND_TIMEOUT} s"
+                f"after {windows} window(s) of {WRITE_COMMAND_TIMEOUT} s at most"
             )
         return bool(result.get("set_result"))
 

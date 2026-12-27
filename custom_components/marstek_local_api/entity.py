@@ -116,7 +116,7 @@ class MarstekEntity(CoordinatorEntity):
             and not self.coordinator.is_category_fresh(description.category)
         ):
             return None
-        return description.value_fn(self.coordinator.data)
+        return description.value_fn(self.coordinator.data or {})
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:

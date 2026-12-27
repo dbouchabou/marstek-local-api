@@ -75,6 +75,10 @@ COMMAND_MAX_ATTEMPTS: Final = 1  # Windows of a read
 FIRST_POLL_TIMEOUT: Final = 5  # Window of a read until the battery answers once
 WRITE_COMMAND_TIMEOUT: Final = 12  # Window of ES.SetMode (frames every 2 s)
 WRITE_COMMAND_MAX_ATTEMPTS: Final = 2  # Windows of ES.SetMode
+# A mode change is given up this long after the call, waiting for a running
+# read included: callers often wait 30 s, and an order they believe lost must
+# not be applied later.
+WRITE_COMMAND_GIVE_UP: Final = 27
 # Circuit breaker open or probing (battery not answering): a mode change is
 # one 12 s window with a frame every 4 s, so a controller commanding every
 # minute does not send bursts to a battery that does not answer.

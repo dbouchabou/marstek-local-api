@@ -24,7 +24,7 @@
 - Période minimale : 10 min (palier moyen) et 1 h (palier lent). Un intervalle court n'accélère que `ES.GetStatus` (puissances, état de charge, énergie).
 
 ## C3. État de charge pris dans `ES.GetStatus`
-- Une seule fonction donne l'état de charge d'une batterie : `es.bat_soc` si « es » est frais et le contient, sinon `battery.soc` si « battery » est frais, sinon inconnu. Utilisée par « State of charge », « Available capacity », les agrégats (moyenne, capacité disponible) et l'événement de changement de mode.
+- Une seule fonction donne l'état de charge d'une batterie : `es.bat_soc` si « es » est frais et le contient, sinon inconnu ; `battery.soc` ne sert que si `ES.GetStatus` ne donne pas l'état de charge (une source lue moins souvent serait encore plus ancienne). Utilisée par « State of charge », « Available capacity », les agrégats (moyenne, capacité disponible) et l'événement de changement de mode.
 - La capacité nominale étant fixe, prendre sa dernière valeur valide (`sanitizer.last_valid`), comme le fait déjà le total.
 
 ## C4. Abandon au premier silence
@@ -60,6 +60,17 @@
 - Horloge système reculée : un âge négatif rend la catégorie due (sinon plus aucune lecture jusqu'au rattrapage).
 - `async_remove_entry` supprime le fichier `.storage` des compteurs ; `async_remove_config_entry_device` autorise la suppression d'un appareil qui n'est plus une batterie configurée ni le système.
 - Textes des options (en, fr) mis à jour si le palier décrit change.
+
+## C11. Corrections de la relecture indépendante (27/12)
+- Un même ordre répété garde la date du premier pour le contrôle de la puissance (C5) : répété chaque minute, il masquait la contradiction.
+- Une lecture du mode sans succès ne fait sauter qu'une lecture à mi-intervalle.
+- Ordre abandonné 27 s après l'appel, attente d'une lecture comprise : jamais appliqué après les 30 s d'un client HTTP.
+- Compteur accepté un peu plus bas (moins de 10 %) : nouvelle base, rien d'ajouté au total du système (avant : toute sa valeur).
+- Batterie injoignable exclue des moyennes et capacités du système.
+- Mode inconnu (redémarrage, panne) relu en premier, une fois par période.
+- Fichier des compteurs illisible : jamais réécrit vide.
+- Sonde du disjoncteur 45 s après un échec, plus repoussée par des ordres sans réponse.
+- Horloge reculée : une valeur datée du futur n'est plus « fraîche ».
 
 ## Tests attendus
 Un test par point, plus : simulation de 24 h d'une batterie (nombre de requêtes par type, jamais deux lectures à moins de 5 s hors exceptions, chaque catégorie fraîche en permanence) ; firmware 148, 150 et 151 identiques ; une catégorie toujours en échec n'affame pas les autres ; les tests existants adaptés seulement quand le comportement voulu change, jamais affaiblis.

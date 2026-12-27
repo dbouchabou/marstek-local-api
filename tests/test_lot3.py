@@ -198,7 +198,10 @@ async def test_soc_from_es_then_battery_then_unknown(hass):
     assert values() == (40, 3.072, 40, 3072)
     fakes.age(c, 3600, "es")
     assert values() == (None, None, None, None)
-    fakes.age(c, -3600, "battery")
+    fakes.age(c, -3600, "battery")  # an older source never replaces it
+    assert values() == (None, None, None, None)
+    del c.data["es"]["bat_soc"]  # firmware without it: other source
+    fakes.age(c, -3600, "es")
     assert values() == (26, 3.7888, 26, 3788.8)
 
 

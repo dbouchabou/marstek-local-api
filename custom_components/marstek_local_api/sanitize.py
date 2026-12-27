@@ -36,6 +36,8 @@ CURRENT_RANGE_A = (-500.0, 500.0)
 COUNTER_MAX_WH = 1.0e8          # 100 MWh: anything above is a glitch
 COUNTER_MAX_RATE_W = 6000.0     # max plausible counter growth rate
 COUNTER_MARGIN_WH = 500.0
+# Below this share of its last value, an accepted lower counter was reset.
+COUNTER_RESET_RATIO = 0.9
 CONFIRM_READINGS = 3            # consistent readings to accept a reset/jump
 UINT16 = 65536
 INT16_MAX = 32767
@@ -129,7 +131,7 @@ def derive_battery_power(es: dict[str, Any]) -> float | None:
     if ongrid is None:
         return None
     offgrid = _to_float(es.get("offgrid_power")) or 0.0
-    return -(ongrid + offgrid)
+    return -(ongrid + offgrid) + 0.0  # no -0.0 at rest
 
 
 def available_capacity_wh(soc: Any, rated_capacity: Any) -> float | None:
@@ -309,7 +311,8 @@ class SystemCounters:
     """Monotonic system energy totals built from per-device counter deltas.
 
     A device that stops answering adds nothing; a device whose counter was
-    accepted as reset contributes its new value (energy since the reset).
+    accepted as reset contributes its new value (energy since the reset);
+    one that went back a little only gives the new base.
     The total is unknown until every expected device has reported once
     since start, or ``grace`` seconds have elapsed: a persisted total may be
     older than the last one shown (abrupt stop), and showing it before the
@@ -363,8 +366,10 @@ class SystemCounters:
             if self._initialisation_done(field):
                 self.totals[field] = sum(per_device.values())
             return
-        delta = value - previous if value >= previous else value
-        self.totals[field] += delta
+        if value < previous * COUNTER_RESET_RATIO:
+            self.totals[field] += value  # restarted from zero
+        else:  # a slightly lower counter (battery restarted) adds nothing
+            self.totals[field] += max(0.0, value - previous)
 
     def total(self, field: str) -> float | None:
         """Return the system total of a counter, None while unknown."""
