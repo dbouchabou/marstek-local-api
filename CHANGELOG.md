@@ -4,6 +4,31 @@ Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Ma
 version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [Lot 4 — configuration, services et CI]
+
+### Corrigé
+- Une batterie déjà configurée (seule ou dans un système) est reconnue par sa MAC Bluetooth ou Wi-Fi,
+  sinon par son adresse, dans toutes les entrées : plus de doublon par la découverte, la saisie
+  manuelle, le DHCP ou les options.
+- DHCP : la nouvelle adresse d'une batterie est enregistrée, y compris dans une entrée à plusieurs
+  batteries ; aucune requête envoyée à une batterie connue dont l'adresse n'a pas changé.
+- « Déjà configurée » et « configuration en cours » affichés au lieu de « erreur inattendue » ; une
+  carte de découverte en attente ne bloque plus l'ajout par l'utilisateur.
+- Adresses échangées par le routeur entre deux batteries : réparables par « Modifier l'IP ».
+- Saisie manuelle : hôte obligatoire, port vérifié.
+- Services toujours enregistrés : une commande pendant un rechargement reçoit un message clair.
+  `request_data_sync` signale une entrée inconnue.
+- Créneaux manuels : arrêt à la première absence de réponse (moins de 30 s au lieu de 3 min).
+- Alerte d'identité effacée avec la batterie ou l'entrée.
+
+### Modifié
+- Menu des options traduit (français, anglais). Les textes d'ajout et de retrait préviennent que les
+  totaux « Marstek System » sont recréés sous de nouvelles entités.
+
+### Ajouté
+- Tests du parcours de configuration et des options ; CI GitHub (pyflakes, pytest) sur Home Assistant
+  2026.2.3 et 2026.12.2.
+
 ## [Lot 3 — charge réduite et anomalies restantes]
 
 Spécification : `docs/lot3-charge-reduite.md`.
