@@ -64,7 +64,7 @@ async def test_one_battery_entry_is_a_list_of_one(full_hass):
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert api.disconnected
     assert not hass.data[DOMAIN]
-    assert not hass.services.has_service(DOMAIN, "set_passive_mode")
+    assert hass.services.has_service(DOMAIN, "set_passive_mode")  # kept (async_setup)
 
 
 async def test_battery_publication_only_refreshes_its_entities(full_hass):
@@ -204,7 +204,6 @@ async def test_failed_start_leaves_nothing_behind(full_hass, monkeypatch):
     await setup_entry(hass, THREE, state=config_entries.ConfigEntryState.SETUP_ERROR)
     assert FakeClient.instances and all(api.disconnected for api in FakeClient.instances)
     assert not hass.data.get(DOMAIN)
-    assert not hass.services.has_service(DOMAIN, "set_passive_mode")
 
 
 async def test_failed_platform_setup_leaves_nothing_behind(full_hass, monkeypatch):
@@ -217,7 +216,6 @@ async def test_failed_platform_setup_leaves_nothing_behind(full_hass, monkeypatc
     await setup_entry(hass, SINGLE, state=config_entries.ConfigEntryState.SETUP_ERROR)
     assert all(api.disconnected for api in FakeClient.instances)
     assert not hass.data.get(DOMAIN)
-    assert not hass.services.has_service(DOMAIN, "set_passive_mode")
 
 
 async def test_one_battery_counters_survive_a_restart(full_hass, monkeypatch):

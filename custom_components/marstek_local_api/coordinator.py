@@ -194,6 +194,11 @@ def _clean_mac(mac: str | None) -> str:
     return (mac or "").replace(":", "").lower()
 
 
+def identity_issue_id(key: str | None) -> str:
+    """Repair issue of a battery answering with another MAC."""
+    return f"identity_{_clean_mac(key)}"
+
+
 # ES.SetMode configuration block of each mode.
 _MODE_CFG_KEYS: dict[str, str] = {
     MODE_AUTO: "auto_cfg",
@@ -828,7 +833,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         answered = device_key(device_info)
         if not answered:
             return
-        issue_id = f"identity_{_clean_mac(self.device_id)}"
+        issue_id = identity_issue_id(self.device_id)
         if _clean_mac(answered) == _clean_mac(self.device_id):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
             self._identity_reported = None
