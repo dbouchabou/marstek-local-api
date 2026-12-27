@@ -41,6 +41,7 @@ from .const import (
     COMMAND_MAX_ATTEMPTS,
     COMMAND_TIMEOUT,
     DEFAULT_MAX_FAILURES,
+    WRITE_COMMAND_GIVE_UP,
     WRITE_COMMAND_MAX_ATTEMPTS,
     WRITE_COMMAND_TIMEOUT,
     DEFAULT_PORT,
@@ -118,6 +119,19 @@ def _empty_command_stats() -> dict[str, Any]:
         # First answer received after the command had failed (no answer in time).
         "late_responses": 0,
     }
+
+
+def _error_of(message: dict) -> dict[str, Any] | None:
+    """JSON-RPC error of an answer, whatever its type; None without error."""
+    error = message.get("error")
+    if error is None or isinstance(error, dict):
+        return error
+    return {"message": str(error)}
+
+
+def _is_answer(message: dict) -> bool:
+    """True for a usable answer: an error, or a result of the expected type."""
+    return _error_of(message) is not None or isinstance(message.get("result"), dict)
 
 
 def _sender_address(host: str | None) -> str | None:
@@ -224,7 +238,9 @@ class MarstekUDPClient:
         self.failures_before_unavailable = max(0, failures_before_unavailable)
         self._consecutive_failures = 0
         self._tripped_at: float | None = None
-        self._probe_interval: float = 60.0  # seconds between recovery probes
+        # Counted from the end of the failed probe: shorter than a 60 s scan
+        # interval, or one due time out of two would be skipped.
+        self._probe_interval: float = 45.0
 
     @property
     def is_available(self) -> bool:
@@ -273,11 +289,11 @@ class MarstekUDPClient:
 
     @property
     def consecutive_failures(self) -> int:
-        """Number of consecutive failures since the last successful command."""
+        """Number of consecutive failures since the last answered command."""
         return self._consecutive_failures
 
-    def _on_command_success(self) -> None:
-        """Update breaker state after a successful command.
+    def _on_command_answered(self) -> None:
+        """Update breaker state after an answered command (a result or an error).
 
         Closes the breaker: clears the failure counter and the trip timestamp.
         This is the "half-open → closed" transition when called after a probe
@@ -291,14 +307,15 @@ class MarstekUDPClient:
                 "Circuit breaker closed: %s recovered after probe", self.host,
             )
 
-    def _on_command_failure(self) -> None:
+    def _on_command_failure(self, method: str) -> None:
         """Update breaker state after a failed command.
 
         Increments the failure counter. If the threshold is reached for the
         first time, records ``_tripped_at`` to start the probe-interval timer.
         If we were in half-open (already tripped) and this is a failed probe,
         we reset ``_tripped_at`` to "now" so the next probe waits another full
-        interval — avoiding hammering a still-broken battery.
+        interval — avoiding hammering a still-broken battery. A failed mode
+        change does not postpone the probe: repeated orders would block it.
         """
         if self.failures_before_unavailable <= 0:
             return  # Breaker disabled, nothing to track
@@ -319,6 +336,8 @@ class MarstekUDPClient:
                     "Probe failed for %s (%d total failures), retrying in %.0fs",
                     self.host, self._consecutive_failures, self._probe_interval,
                 )
+                if method == METHOD_ES_SET_MODE:
+                    return
             self._tripped_at = now
 
     async def connect(self) -> None:
@@ -414,26 +433,26 @@ class MarstekUDPClient:
             return
         try:
             message = json.loads(data.decode())
-            _LOGGER.debug(
-                "Recv from %s:%s (%d bytes): %s",
-                addr[0], addr[1], len(data), message,
-            )
-            if not isinstance(message, dict) or type(message.get("id")) is not int:
-                _LOGGER.debug("Ignoring datagram without message id from %s", addr[0])
-                return
-            self._track_answer(message)
-            # Snapshot to allow safe (un)register during dispatch.
-            for handler in list(self._handlers):
-                try:
-                    result = handler(message, addr)
-                    if asyncio.iscoroutine(result):
-                        await result
-                except Exception as err:  # pylint: disable=broad-except
-                    _LOGGER.error("Handler error: %s", err, exc_info=True)
-        except json.JSONDecodeError as err:
+        except (ValueError, RecursionError) as err:  # invalid UTF-8 or JSON
             _LOGGER.error(
-                "JSON decode failed from %s: %s (data=%r)", addr, err, data[:200],
+                "Unreadable datagram from %s: %s (data=%r)", addr, err, data[:200],
             )
+            return
+        _LOGGER.debug(
+            "Recv from %s:%s (%d bytes): %s", addr[0], addr[1], len(data), message,
+        )
+        if not isinstance(message, dict) or type(message.get("id")) is not int:
+            _LOGGER.debug("Ignoring datagram without message id from %s", addr[0])
+            return
+        self._track_answer(message)
+        # Snapshot to allow safe (un)register during dispatch.
+        for handler in list(self._handlers):
+            try:
+                result = handler(message, addr)
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception as err:  # pylint: disable=broad-except
+                _LOGGER.error("Handler error: %s", err, exc_info=True)
 
     def _track_answer(self, message: dict) -> None:
         """Count duplicate answers and late ones (after the command failed).
@@ -445,7 +464,7 @@ class MarstekUDPClient:
         refused it (``set_result`` false or an error).
         """
         entry = self._recent_ids.get(message.get("id"))
-        if entry is None:
+        if entry is None or not _is_answer(message):
             return
         method, answered, finished, params = entry
         if answered:
@@ -456,9 +475,7 @@ class MarstekUDPClient:
             return
         self._stats(method)["late_responses"] += 1
         if method == METHOD_ES_SET_MODE:
-            applied = "error" not in message and bool(
-                (message.get("result") or {}).get("set_result")
-            )
+            applied = _error_of(message) is None and bool(message["result"].get("set_result"))
             _LOGGER.info(
                 "Late %s to %s from %s after the command failed: the battery %s the mode",
                 "answer" if applied else "refusal", method, self.host,
@@ -513,13 +530,16 @@ class MarstekUDPClient:
         timeout: float | None = None,
         max_attempts: int | None = None,
         resend_interval: float | None = None,
+        give_up_after: float | None = None,
     ) -> dict | None:
         """Send a JSON-RPC command and wait for the matching response.
 
         Serialized via the client's lock — only one command in flight per
         battery at a time. ``timeout``: length of one window; ``max_attempts``:
-        number of windows. Honors ``request_delay`` and RESEND_INTERVAL for
-        pacing. Updates the circuit breaker counters.
+        number of windows. ``give_up_after``: seconds from this call after
+        which nothing more is sent, waiting for the lock included. Honors
+        ``request_delay`` and RESEND_INTERVAL for pacing. Updates the circuit
+        breaker counters.
         """
         # Fail fast, without waiting for the lock or opening a socket, once
         # the entry is unloaded (pending read-back, late poll).
@@ -530,25 +550,34 @@ class MarstekUDPClient:
         window = timeout if timeout is not None else COMMAND_TIMEOUT
         attempt_limit = max_attempts if max_attempts is not None else COMMAND_MAX_ATTEMPTS
 
+        give_up_at = float("inf") if give_up_after is None else _now() + give_up_after
+
         async with self._command_lock:
             # Under the lock: after a lost socket, concurrent commands (poll,
             # mode change, read-back) must not each open one.
             if not self._connected:
                 await self.connect()
             await self._pace(method)
+            if _now() >= give_up_at:  # nothing sent: not a battery failure
+                raise MarstekAPIError(
+                    f"{method} not sent to {self.host}: busy for {give_up_after:.0f} s"
+                )
 
             try:
                 result = await self._send_command_locked(
-                    method, params, window, attempt_limit, resend_interval,
+                    method, params, window, attempt_limit, resend_interval, give_up_at,
                 )
                 if result is not None:
-                    self._on_command_success()
+                    self._on_command_answered()
                 else:
-                    self._on_command_failure()
+                    self._on_command_failure(method)
                 return result
+            except MarstekResponseError:  # an error answer: the battery answers
+                self._on_command_answered()
+                raise
             except Exception:
                 if not self._closed:  # unloaded meanwhile: not a battery failure
-                    self._on_command_failure()
+                    self._on_command_failure(method)
                 raise
             finally:
                 self._last_command_at = _now()
@@ -560,6 +589,7 @@ class MarstekUDPClient:
         window: float,
         attempt_limit: int,
         resend_interval: float | None = None,
+        give_up_at: float = float("inf"),
     ) -> dict | None:
         """Windows of resends of one frame. Must be called with the lock held.
 
@@ -581,8 +611,13 @@ class MarstekUDPClient:
 
         def handler(message, _addr):
             # Other ids (late answers to earlier commands) and duplicates of
-            # this one are ignored; _track_answer counts duplicates.
-            if message.get("id") != msg_id or response_event.is_set():
+            # this one are ignored (_track_answer counts duplicates), and so
+            # are unusable answers: the frame is sent again.
+            if (
+                message.get("id") != msg_id
+                or response_event.is_set()
+                or not _is_answer(message)
+            ):
                 return
             response_data.update(message)
             response_event.set()
@@ -592,7 +627,9 @@ class MarstekUDPClient:
             first_sent: float | None = None
             frames = 0
             for attempt in range(1, attempt_limit + 1):
-                deadline = _now() + window
+                if _now() >= give_up_at and not response_event.is_set():
+                    break
+                deadline = min(_now() + window, give_up_at)
                 window_frames = 0
                 try:
                     while True:
@@ -612,11 +649,10 @@ class MarstekUDPClient:
                         remaining = deadline - _now()
                         if await _wait(response_event, min(resend_interval or RESEND_INTERVAL, remaining)):
                             break
-                        if _now() >= deadline:
+                        if _now() >= deadline and not response_event.is_set():
                             raise TimeoutError
                     resends = max(0, window_frames - 1)
-                    if "error" in response_data:
-                        error = response_data["error"]
+                    if (error := _error_of(response_data)) is not None:
                         error_code = error.get("code")
                         error_msg = error.get("message")
                         self._record_command_result(
@@ -636,7 +672,7 @@ class MarstekUDPClient:
                         "%s ok in %.2fs (window %d, %d frame(s))",
                         method, latency, attempt, frames,
                     )
-                    return response_data.get("result")
+                    return response_data["result"]
 
                 except TimeoutError:
                     self._record_command_result(
@@ -806,10 +842,9 @@ class MarstekUDPClient:
         discovered_macs: set[str] = set()
 
         def handler(message, addr):
-            msg_id = message.get("id")
-            if msg_id != 0 or "result" not in message:
+            result = message.get("result")
+            if message.get("id") != 0 or not isinstance(result, dict):
                 return
-            result = message["result"]
             ble_mac = result.get("ble_mac")
             if not ble_mac or ble_mac in discovered_macs:
                 return
@@ -910,11 +945,12 @@ class MarstekUDPClient:
             timeout=WRITE_COMMAND_TIMEOUT,
             max_attempts=windows,
             resend_interval=resend_interval,
+            give_up_after=WRITE_COMMAND_GIVE_UP,
         )
         if result is None:
             raise MarstekAPIError(
                 f"No answer from {self.host} to {METHOD_ES_SET_MODE} "
-                f"after {windows} window(s) of {WRITE_COMMAND_TIMEOUT} s"
+                f"after {windows} window(s) of {WRITE_COMMAND_TIMEOUT} s at most"
             )
         return bool(result.get("set_result"))
 

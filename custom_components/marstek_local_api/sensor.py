@@ -31,7 +31,7 @@ from .entity import (
     battery_entities,
     system_entities,
 )
-from .sanitize import available_capacity_wh, battery_state
+from .sanitize import battery_state
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -49,10 +49,10 @@ def _wh_to_kwh(value: float | int | None) -> float | None:
         return None
 
 
-def _available_capacity_kwh(data: dict) -> float | None:
-    """Energy the battery can still store, in kilowatt-hours."""
-    battery = data.get("battery", {})
-    return _wh_to_kwh(available_capacity_wh(battery.get("soc"), battery.get("rated_capacity")))
+def _power_share(data: dict, sign: int) -> float | None:
+    """Battery power in one direction (1: charging, -1: discharging), W."""
+    power = data.get("es", {}).get("bat_power")
+    return None if power is None else max(0, sign * power)
 
 
 SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
@@ -63,8 +63,7 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         native_unit_of_measurement=PERCENTAGE,
         device_class=SensorDeviceClass.BATTERY,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda data: data.get("battery", {}).get("soc"),
-        category="battery",
+        coordinator_fn=lambda coordinator: coordinator.soc,
     ),
     MarstekSensorEntityDescription(
         key="battery_temperature",
@@ -136,7 +135,7 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfPower.WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda data: max(0, data.get("es", {}).get("bat_power", 0) or 0),
+        value_fn=lambda data: _power_share(data, 1),
         category="es",
     ),
     MarstekSensorEntityDescription(
@@ -145,7 +144,7 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfPower.WATT,
         device_class=SensorDeviceClass.POWER,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda data: max(0, -(data.get("es", {}).get("bat_power", 0) or 0)),
+        value_fn=lambda data: _power_share(data, -1),
         category="es",
     ),
     MarstekSensorEntityDescription(
@@ -160,8 +159,7 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=_available_capacity_kwh,
-        category="battery",
+        coordinator_fn=lambda coordinator: _wh_to_kwh(coordinator.available_capacity),
     ),
     MarstekSensorEntityDescription(
         key="grid_power",

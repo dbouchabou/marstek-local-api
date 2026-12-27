@@ -51,7 +51,7 @@
       },
       "scan_interval": {
         "title": "Update interval",
-        "description": "How often (in seconds) Home Assistant polls each battery for high-priority data (ES.GetStatus, Bat.GetStatus). Lower values give fresher data but increase UDP pressure on the battery firmware. Range: 15-900 seconds.",
+        "description": "How often (in seconds) Home Assistant polls each battery for high-priority data (ES.GetStatus: powers, state of charge, energy). The other data (battery, energy meter, mode: every 5 polls and at most every 10 minutes; device, Wi-Fi, Bluetooth: every 30 polls and at most every hour) is read one request at a time, half-way between two polls. Lower values give fresher data but increase UDP pressure on the battery firmware. Range: 15-900 seconds.",
         "data": {
           "scan_interval": "Update interval (seconds)"
         }
@@ -72,7 +72,7 @@
       },
       "poll_settings": {
         "title": "Polling toggles",
-        "description": "Disable polling of specific API calls when their pressure on the firmware outweighs the value of the data.\n\n• ES.GetMode (poll_mode): if you see device resets correlated with mode polling — notably on Venus V148 firmware — turn this OFF. The operating_mode sensor stops refreshing.\n\n• EM.GetStatus (poll_em): if you feed CT data to the battery from an external Shelly Pro 3EM (real or virtual via the marstek_virtual_shelly add-on), polling the battery's relayed EM data is redundant and adds UDP pressure for no gain. Turn this OFF; the ct_phase_*_power and ct_total_power sensors stop refreshing.\n\nThese toggles only affect the medium-priority tier. High-priority polls (ES.GetStatus, Bat.GetStatus) are not configurable.",
+        "description": "Disable polling of specific API calls when their pressure on the firmware outweighs the value of the data.\n\n• ES.GetMode (poll_mode): if you see device resets correlated with mode polling — notably on Venus V148 firmware — turn this OFF. The operating_mode sensor stops refreshing.\n\n• EM.GetStatus (poll_em): if you feed CT data to the battery from an external Shelly Pro 3EM (real or virtual via the marstek_virtual_shelly add-on), polling the battery's relayed EM data is redundant and adds UDP pressure for no gain. Turn this OFF; the ct_phase_*_power and ct_total_power sensors stop refreshing.\n\nBoth are read every 5 polls; the mode is also read when the measured power contradicts the last Passive command. The other reads (ES.GetStatus at every poll, Bat.GetStatus every 5 polls) are not configurable.",
         "data": {
           "poll_mode": "Poll operating mode (ES.GetMode)",
           "poll_em": "Poll energy meter (EM.GetStatus)"

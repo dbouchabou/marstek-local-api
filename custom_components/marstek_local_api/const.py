@@ -45,9 +45,13 @@ DISCOVERY_TIMEOUT: Final = 9  # Discovery window in seconds
 DISCOVERY_BROADCAST_INTERVAL: Final = 2  # Broadcast every 2 seconds during discovery
 
 # Polling tiers (in multiples of the scan interval, scheduled by elapsed time)
-UPDATE_INTERVAL_FAST: Final = 1  # ES, Battery status
-UPDATE_INTERVAL_MEDIUM: Final = 5  # EM, PV, Mode
-UPDATE_INTERVAL_SLOW: Final = 10  # Device, WiFi, BLE
+UPDATE_INTERVAL_FAST: Final = 1  # ES
+UPDATE_INTERVAL_MEDIUM: Final = 5  # Battery status, EM, PV, Mode
+UPDATE_INTERVAL_SLOW: Final = 30  # Device, WiFi, BLE
+# Shortest period of these tiers (seconds): a short scan interval refreshes
+# ES.GetStatus only, never the requests suspected of freezing the battery.
+MIN_PERIOD_MEDIUM: Final = 600
+MIN_PERIOD_SLOW: Final = 3600
 
 # A value is shown as unknown once its category missed this many polls in a
 # row (measured from the real cycle length of its tier).
@@ -71,6 +75,10 @@ COMMAND_MAX_ATTEMPTS: Final = 1  # Windows of a read
 FIRST_POLL_TIMEOUT: Final = 5  # Window of a read until the battery answers once
 WRITE_COMMAND_TIMEOUT: Final = 12  # Window of ES.SetMode (frames every 2 s)
 WRITE_COMMAND_MAX_ATTEMPTS: Final = 2  # Windows of ES.SetMode
+# A mode change is given up this long after the call, waiting for a running
+# read included: callers often wait 30 s, and an order they believe lost must
+# not be applied later.
+WRITE_COMMAND_GIVE_UP: Final = 27
 # Circuit breaker open or probing (battery not answering): a mode change is
 # one 12 s window with a frame every 4 s, so a controller commanding every
 # minute does not send bursts to a battery that does not answer.
@@ -117,12 +125,12 @@ EVENT_MODE_CHANGED: Final = f"{DOMAIN}_mode_changed"
 # A mode change seen within this many seconds of the matching accepted
 # command is attributed to Home Assistant.
 MODE_COMMAND_WINDOW: Final = 120
-# ES.GetMode is read at every poll from this firmware version on; below it
-# (V148, reported sensitive to this read) it stays in the medium tier.
-MODE_EVERY_CYCLE_MIN_FIRMWARE: Final = 150
-# With the mode read at every poll, a read-back after a command is only made
-# when the next poll of the battery is further away than this (seconds).
-MODE_READ_BACK_MIN_DELAY: Final = 20
+# The measured grid power is compared with a Passive command once the command
+# is older than this (seconds): time for the battery to reach the power.
+PASSIVE_CHECK_MIN_AGE: Final = 30
+# Below this grid power (W) a battery is not following a charge or discharge
+# command; above it, it is not following a 0 W command.
+PASSIVE_CHECK_POWER_W: Final = 50
 
 # Battery states
 BATTERY_STATE_IDLE: Final = "idle"

@@ -74,6 +74,7 @@ class FakeApi:
         }
         self.gates: dict[str, asyncio.Event] = {}
         self.calls: list[str] = []
+        self.log: list[tuple[float, str]] = []  # same, with the (monotonic) time
         self.set_calls: list[dict] = []
         self.set_result: Any = True
         self._command_stats: dict[str, dict] = {}
@@ -154,6 +155,7 @@ class FakeApi:
 
     async def _read(self, name: str):
         self.calls.append(name)
+        self.log.append((co.time.monotonic(), name))
         gate = self.gates.get(name)
         if gate is not None:
             await gate.wait()
@@ -203,6 +205,7 @@ class FakeClient(FakeApi):
     answers: dict[str, dict] = {}
     gates_at_start: dict[str, str] = {}  # host -> read that never answers
     silent_at_start: set[str] = set()  # hosts that answer nothing
+    no_socket: set[str] = set()  # hosts whose socket does not open
 
     def __init__(self, hass, host=None, remote_port=30000, **_kwargs):
         super().__init__(device=dict(FakeClient.answers[host]))
@@ -215,7 +218,8 @@ class FakeClient(FakeApi):
         FakeClient.instances.append(self)
 
     async def connect(self):
-        return None
+        if self.host in FakeClient.no_socket:
+            raise OSError("network unreachable")
 
     async def disconnect(self):
         self.disconnected = True
@@ -224,25 +228,33 @@ class FakeClient(FakeApi):
 class FakeClock:
     """Simulated time for the batteries' fixed-rate clocks.
 
-    Replaces async_track_time_interval and the time module of the
-    coordinator: ``advance`` moves time and fires every due time on the way,
-    like Home Assistant's async_fire_time_changed.
+    Replaces async_track_time_interval, async_call_later and the time module
+    of the coordinator: ``advance`` moves time and fires every due time on
+    the way, like Home Assistant's async_fire_time_changed.
+    ``wall_offset``: system clock changes, unseen by the monotonic time.
     """
 
     def __init__(self) -> None:
         self.now = 1_800_000_000.0
         self.timers: list[dict] = []
         self.now_argument = True
+        self.wall_offset = 0.0
 
     def time(self) -> float:
-        return self.now
+        return self.now + self.wall_offset
 
     def monotonic(self) -> float:
         return self.now
 
     def track(self, hass, action, interval, *, name=None, cancel_on_shutdown=None):
-        timer = {"action": action, "interval": interval.total_seconds(),
-                 "next": self.now + interval.total_seconds(), "active": True, "name": name}
+        return self._add(action, interval.total_seconds(), repeat=True, name=name)
+
+    def later(self, hass, delay, job):
+        return self._add(job.target, delay, repeat=False, name=None)
+
+    def _add(self, action, delay, *, repeat, name):
+        timer = {"action": action, "interval": delay, "next": self.now + delay,
+                 "active": True, "repeat": repeat, "name": name}
         self.timers.append(timer)
 
         def unsub():
@@ -259,6 +271,7 @@ class FakeClock:
             timer = min(due, key=lambda t: t["next"])
             self.now = timer["next"]
             timer["next"] += timer["interval"]
+            timer["active"] = timer["repeat"]
             # Home Assistant passes the time; ``now_argument`` False passes None.
             timer["action"](dt_util.utcnow() if self.now_argument else None)
             for _ in range(20):  # let the started polls run until they wait

@@ -54,6 +54,11 @@ def _entry_device(host: str, port: int, source: dict[str, Any], model: str | Non
     }
 
 
+def _device_label(device: dict[str, Any]) -> str:
+    """Name given by the user, else model of a configured battery."""
+    return device.get("name") or device.get("device") or "Device"
+
+
 async def discover_batteries(hass: HomeAssistant) -> list[dict[str, Any]]:
     """Broadcast discovery with a temporary client (own ephemeral socket).
 
@@ -307,6 +312,14 @@ class OptionsFlow(config_entries.OptionsFlow):
         # async_step_edit_device_ip_form.
         self._edit_device_index: int | None = None
 
+    def _device_options(self) -> dict[int, str]:
+        """Choice of a battery: its index and its label."""
+        return {
+            index: f"{_device_label(device)} "
+                   f"({device.get(CONF_HOST)}:{device.get(CONF_PORT, DEFAULT_PORT)})"
+            for index, device in enumerate(self._devices)
+        }
+
     def _save_devices(self, devices: list[dict[str, Any]]) -> None:
         """Store the new battery list of a multi-battery entry."""
         self.hass.config_entries.async_update_entry(
@@ -479,8 +492,8 @@ class OptionsFlow(config_entries.OptionsFlow):
           ``ct_phase_*_power`` and ``ct_total_power`` sensors stop
           refreshing.
 
-        Both toggles only affect the medium polling tier; high-priority
-        polls (ES.GetStatus, Bat.GetStatus) are unchanged.
+        The other reads (ES.GetStatus at every poll, Bat.GetStatus every 5
+        polls) are unchanged.
         """
         if user_input is not None:
             return self.async_create_entry(
@@ -546,16 +559,10 @@ class OptionsFlow(config_entries.OptionsFlow):
             self._edit_device_index = idx
             return await self.async_step_edit_device_ip_form()
 
-        device_options = {
-            idx: f"{d.get('device', f'Device {idx + 1}')} "
-                 f"({d.get(CONF_HOST, d.get('host'))}:{d.get(CONF_PORT, d.get('port', DEFAULT_PORT))})"
-            for idx, d in enumerate(self._devices)
-        }
-
         return self.async_show_form(
             step_id="edit_device_ip",
             data_schema=vol.Schema(
-                {vol.Required("device", default=0): vol.In(device_options)}
+                {vol.Required("device", default=0): vol.In(self._device_options())}
             ),
         )
 
@@ -645,8 +652,6 @@ class OptionsFlow(config_entries.OptionsFlow):
 
         default_host = target.get(CONF_HOST, target.get("host", ""))
         default_port = target.get(CONF_PORT, target.get("port", DEFAULT_PORT))
-        device_name = target.get("device", "device")
-
         return self.async_show_form(
             step_id="edit_device_ip_form",
             data_schema=vol.Schema(
@@ -658,7 +663,7 @@ class OptionsFlow(config_entries.OptionsFlow):
                 }
             ),
             errors=errors,
-            description_placeholders={"device_name": device_name},
+            description_placeholders={"device_name": _device_label(target)},
         )
 
     async def async_step_rename_device(
@@ -670,10 +675,7 @@ class OptionsFlow(config_entries.OptionsFlow):
 
         errors: dict[str, str] = {}
 
-        device_options = {
-            idx: f"{device.get('device', f'Device {idx + 1}')} ({device.get(CONF_HOST, device.get('host'))}:{device.get(CONF_PORT, device.get('port', DEFAULT_PORT))})"
-            for idx, device in enumerate(self._devices)
-        }
+        device_options = self._device_options()
 
         if user_input is not None:
             device_index = user_input["device"]
@@ -685,30 +687,26 @@ class OptionsFlow(config_entries.OptionsFlow):
                 errors["base"] = "device_not_found"
             else:
                 current_device = self._devices[device_index]
-                if current_device.get("device") == new_name:
+                if _device_label(current_device) == new_name:
                     return self.async_create_entry(title="", data=self._options_preserving())
 
                 updated_devices = list(self._devices)
-                updated_device = dict(updated_devices[device_index])
-                updated_device["device"] = new_name
-                updated_devices[device_index] = updated_device
+                # "device" stays the model: capabilities and scaling need it.
+                updated_devices[device_index] = {**current_device, "name": new_name}
 
                 self._save_devices(updated_devices)
                 return self.async_create_entry(title="", data=self._options_preserving())
 
         default_index = 0
-        default_name = (
-            self._devices[default_index].get("device", f"Device {default_index + 1}")
-            if self._devices
-            else ""
-        )
 
         return self.async_show_form(
             step_id="rename_device",
             data_schema=vol.Schema(
                 {
                     vol.Required("device", default=default_index): vol.In(device_options),
-                    vol.Required("name", default=default_name): cv.string,
+                    vol.Required(
+                        "name", default=_device_label(self._devices[default_index])
+                    ): cv.string,
                 }
             ),
             errors=errors,
@@ -726,10 +724,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         if len(self._devices) <= 1:
             errors["base"] = "cannot_remove_last_device"
 
-        device_options = {
-            idx: f"{device.get('device', f'Device {idx + 1}')} ({device.get(CONF_HOST, device.get('host'))}:{device.get(CONF_PORT, device.get('port', DEFAULT_PORT))})"
-            for idx, device in enumerate(self._devices)
-        }
+        device_options = self._device_options()
 
         if user_input is not None:
             if errors:

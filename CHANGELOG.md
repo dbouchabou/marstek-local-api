@@ -4,6 +4,47 @@ Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Ma
 version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [Lot 3 — charge réduite et anomalies restantes]
+
+Spécification : `docs/lot3-charge-reduite.md`.
+
+### Modifié — relevés
+- Une requête à la fois : à chaque échéance `ES.GetStatus` seul, puis, à mi-intervalle, au plus une
+  autre lecture, celle dont la dernière tentative est la plus ancienne parmi celles à faire. Rafale
+  seulement au premier relevé et sur demande (`request_data_sync`, `update_entity`).
+- `Bat.GetStatus` tous les 5 relevés (à chaque relevé, à mi-intervalle, si `ES.GetStatus` ne donne pas
+  l'état de charge) ; modèle, Wi-Fi et Bluetooth tous les 30 relevés. Jamais plus
+  souvent que toutes les 10 min et toutes les heures : réduire l'intervalle n'accélère que `ES.GetStatus`.
+- État de charge pris dans `ES.GetStatus`, sinon dans `Bat.GetStatus` : une seule fonction pour les
+  capteurs, les agrégats et l'événement de changement de mode. Capacité nominale : dernière valeur valide.
+- Rafale abandonnée à la première lecture sans réponse (une réponse en erreur n'est pas un silence).
+- Mode relu tous les 5 relevés pour tous les firmwares (annule la fonction C du lot 2), et tout de suite
+  quand la puissance au réseau contredit la commande Passif ou que sa durée est écoulée. La lecture à
+  mi-intervalle est alors sautée une fois. Une batterie pleine à qui l'on demande de charger ne provoque
+  qu'une relecture, et ses autres valeurs restent fraîches. Relecture après une commande conservée, sans la règle des 20 s.
+
+### Corrigé
+- Une réponse en erreur JSON-RPC ferme le disjoncteur et rend la batterie joignable. Trame illisible ou
+  résultat d'un type inattendu : ignorés (la trame est réémise), sans exception perdue.
+- Une batterie dont le socket ne s'ouvre pas au démarrage garde ses entités ; les `unique_id` du système
+  ne dépendent plus que des batteries configurées.
+- « Power in », « Power out », « Charging enabled », « Discharging enabled » : inconnus si la donnée manque.
+- Renommer une batterie : nom dans son propre champ, plus effacé par le modèle annoncé.
+- Horloge système reculée : les lectures continuent.
+
+- Relecture indépendante : ordre répété chaque minute qui masquait une batterie hors commande ; ordre
+  appliqué après 30 s (abandonné à 27 s) ; ordres bloqués au réveil d'une batterie par une rafale de relectures du mode ; total du système augmenté de tout le compteur d'une batterie
+  revenue 1 Wh en arrière ; batterie muette gardée dans les moyennes du système ; compteurs effacés si
+  leur fichier était illisible ; lectures bloquées par un mode sans réponse ; sonde de reprise repoussée
+  par des ordres sans réponse ; « CT connected » et « Bluetooth connected » inconnus si la donnée manque ;
+  « Power » n'affiche plus −0.
+
+### Ajouté
+- Simulation d'une journée (trois batteries, pertes, silences, ordres, rechargements) dans les tests.
+- Version 1.3.0 dans le manifest, liens vers ce dépôt.
+- Suppression du fichier des compteurs avec l'entrée ; suppression possible d'un appareil qui n'est plus
+  une batterie configurée ni le système.
+
 ## [Lot 2 — en cours]
 
 Spécification : `docs/lot2-factorisation-parallelisme.md`.

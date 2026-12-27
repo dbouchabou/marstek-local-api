@@ -67,6 +67,7 @@ async def full_hass(tmp_path, monkeypatch):
     FakeClient.answers = {}
     FakeClient.gates_at_start = {}
     FakeClient.silent_at_start = set()
+    FakeClient.no_socket = set()
     for module in (co, integration):
         monkeypatch.setattr(module, "MarstekUDPClient", FakeClient, raising=False)
     yield instance
@@ -79,6 +80,7 @@ def clock(monkeypatch):
     """Simulated time and clocks for the battery coordinators."""
     fake = FakeClock()
     monkeypatch.setattr(co, "async_track_time_interval", fake.track)
+    monkeypatch.setattr(co, "async_call_later", fake.later)
     monkeypatch.setattr(co, "time", fake)
     return fake
 
