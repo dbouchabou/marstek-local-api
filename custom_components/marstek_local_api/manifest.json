@@ -16,5 +16,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/dbouchabou/marstek-local-api/issues",
   "requirements": [],
-  "version": "1.3.0"
+  "version": "1.3.1"
 }

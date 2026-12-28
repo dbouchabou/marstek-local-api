@@ -106,7 +106,7 @@ async def test_spontaneous_switch_seen_despite_frequent_commands(hass, setup, ca
         api.calls.clear()
         await run(c)  # periodic poll: mode due 540 s after the last read
         await hass.async_block_till_done()
-    assert api.calls == ["es", "bat", "em", "mode"]
+    assert api.calls == ["es", "em", "mode"]
     assert [(e.data["from_mode"], e.data["to_mode"]) for e in events] == [("Passive", "Auto")]
     assert events[0].data["commanded"] is False
     assert events[0].data["passive_expired"] is False

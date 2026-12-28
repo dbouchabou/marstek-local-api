@@ -41,7 +41,12 @@ async def test_tiers_are_time_based_and_out_of_cycle_refresh_does_not_shift(hass
     for category in ("battery", "em", "mode"):
         c.category_last_read[category] -= 500
     await run(c)
-    assert api.calls == ["es", "bat", "em", "mode"]
+    assert api.calls == ["es", "em", "mode"]
+    api.calls.clear()
+    # "battery" once per hour (3540 s threshold)
+    c.category_last_read["battery"] -= 3000
+    await run(c)
+    assert api.calls == ["es", "bat"]
 
 
 async def test_staleness_uses_scan_interval_not_the_measured_cycle(hass):

@@ -47,7 +47,7 @@ async def test_24_hours_of_one_battery(hass, clock, firmware):
         assert all(c.is_category_fresh(name) for name in ("es", "battery", "em", "mode"))
     counts = Counter(name for _, name in api.log)
     # Every poll, every 5 polls, every 30 polls (the first reads being in the burst).
-    assert counts == {"es": 720, "bat": 143, "em": 143, "mode": 143, "device": 24, "wifi": 23}
+    assert counts == {"es": 720, "em": 143, "mode": 143, "bat": 24, "device": 23, "wifi": 23}
     times = [at for at, _ in api.log]
     assert min(b - a for a, b in zip(times, times[1:])) >= 5
     await c.async_stop()
@@ -67,8 +67,8 @@ async def test_short_interval_only_speeds_up_es(hass, clock, interval):
         assert all(c.is_category_fresh(name) for name in ("es", "battery", "em", "mode"))
     counts = Counter(name for _, name in api.log)
     assert counts["es"] == DAY // interval
-    assert all(125 <= counts[name] <= 152 for name in ("bat", "em", "mode"))
-    assert counts["device"] <= 25 and counts["wifi"] <= 25
+    assert all(125 <= counts[name] <= 152 for name in ("em", "mode"))
+    assert all(20 <= counts[name] <= 25 for name in ("bat", "device", "wifi"))
     times = [at for at, _ in api.log]
     assert min(b - a for a, b in zip(times, times[1:])) >= 15
     await c.async_stop()

@@ -19,6 +19,7 @@
 - Les périodes restent calculées sur la dernière lecture réussie (`category_last_read`).
 
 ## C2. `Bat.GetStatus` tous les 5 relevés
+> Remplacé par la version 1.3.1 (une fois par heure) : voir `CHANGELOG.md`.
 - « battery » passe au palier moyen. Exception : si `ES.GetStatus` ne fournit pas `bat_soc`, « battery » reste à chaque relevé (l'état de charge n'a pas d'autre source).
 - Palier lent (device, wifi, ble) : 30 relevés au lieu de 10.
 - Période minimale : 10 min (palier moyen) et 1 h (palier lent). Un intervalle court n'accélère que `ES.GetStatus` (puissances, état de charge, énergie).
