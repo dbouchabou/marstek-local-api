@@ -126,7 +126,7 @@ def test_unknown_category_and_non_numbers():
     assert p.sanitize("battery", {"soc": "42"}, T0)["soc"] == 42.0
 
 
-def test_available_capacity():
-    assert s.available_capacity_wh(26, 5120) == 3788.8
-    assert s.available_capacity_wh(None, 5120) is None
-    assert s.available_capacity_wh("x", 5120) is None
+def test_capacity_share():
+    assert s.capacity_share_wh(74, 5120) == 3788.8
+    assert s.capacity_share_wh(None, 5120) is None
+    assert s.capacity_share_wh("x", 5120) is None

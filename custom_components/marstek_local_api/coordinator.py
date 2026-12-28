@@ -64,7 +64,7 @@ from .sanitize import (
     ES_COUNTERS,
     PayloadSanitizer,
     SystemCounters,
-    available_capacity_wh,
+    capacity_share_wh,
     battery_state,
     derive_battery_power,
 )
@@ -89,7 +89,9 @@ TIER_MIN_PERIODS: dict[str, int] = {
 # In priority order: "es" opens every poll, the others follow when due.
 CATEGORY_TIERS: dict[str, str] = {
     "es": TIER_FAST,
-    "battery": TIER_MEDIUM,
+    # Bat.GetStatus silences some batteries for 40 s (one read out of four on
+    # firmware 151, measured on 28/12/2026): as rare as possible.
+    "battery": TIER_SLOW,
     "em": TIER_MEDIUM,
     "pv": TIER_MEDIUM,
     "mode": TIER_MEDIUM,
@@ -450,12 +452,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         )
         available = [c.available_capacity for c in coordinators if c.available_capacity is not None]
         aggregates["total_available_capacity"] = sum(available) if available else None
-        remaining = [
-            c.data.get("battery", {}).get("bat_capacity")
-            for c in coordinators
-            if c.is_category_fresh("battery")
-        ]
-        remaining = [value for value in remaining if value is not None]
+        remaining = [c.remaining_capacity for c in coordinators if c.remaining_capacity is not None]
         aggregates["total_remaining_capacity"] = sum(remaining) if remaining else None
         aggregates["fresh_devices"] = len(es_fresh)
         # System entities are available while one battery is reachable.
@@ -588,6 +585,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         # Contradiction with the command for which the mode was already read.
         self._checked_contradiction: str | None = None
         self._last_contradiction: str | None = None  # at the last ES.GetStatus
+        self._battery_wanted = False  # order not followed: are the flags off?
         self._clock_started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
         self._read_back: asyncio.Task | None = None  # last mode read-back
@@ -672,6 +670,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         every minute would hide a battery leaving the commanded mode by
         itself. A read in the future (system clock set back) is due.
         """
+        if category == "battery" and self._battery_wanted:
+            return True
         if self._force_since is not None and (
             self.category_last_read.get(category, float("-inf")) <= self._force_since
         ):
@@ -707,16 +707,32 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     def _read_priority(self, category: str) -> tuple[bool, float]:
         """Order of the half-interval reads: the smallest is read first.
 
-        An unknown mode (restart, outage) comes first, once per period: a
-        mode never answered must not starve the others.
+        "battery" comes first when an order is not followed. So does an
+        unknown mode (restart, outage), once per period: a mode never answered
+        must not starve the others.
         """
         attempt = self.category_last_attempt.get(category, float("-inf"))
-        urgent = (
+        urgent = (category == "battery" and self._battery_wanted) or (
             category == "mode"
             and not self.is_category_fresh(category)
             and time.monotonic() - attempt >= self._category_period(category)
         )
         return not urgent, attempt
+
+    def _want_battery_flags(self, contradiction: str) -> None:
+        """Have "battery" read at mid-interval if an order does not start.
+
+        Still in Passive without power: its charging or discharging may be
+        disabled, which only Bat.GetStatus tells. At most once per
+        MIN_PERIOD_MEDIUM, the request itself disturbing the battery.
+        """
+        age = time.monotonic() - self.category_last_attempt.get("battery", float("-inf"))
+        if (
+            contradiction == "idle"
+            and self._last_read_mode == MODE_PASSIVE
+            and age >= MIN_PERIOD_MEDIUM
+        ):
+            self._battery_wanted = self._half_read_allowed = True
 
     def force_full_poll(self) -> None:
         """Sync request: every category not read since now is due.
@@ -812,7 +828,16 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
     @property
     def available_capacity(self) -> float | None:
         """Energy the battery can still store (Wh)."""
-        return available_capacity_wh(self.soc, self.rated_capacity)
+        return None if self.soc is None else capacity_share_wh(100 - self.soc, self.rated_capacity)
+
+    @property
+    def remaining_capacity(self) -> float | None:
+        """Energy left in the battery (Wh), as fresh as the state of charge.
+
+        Computed: Bat.GetStatus gives it, but is read once per hour. Within
+        81 Wh of its value over three days on three batteries.
+        """
+        return capacity_share_wh(self.soc, self.rated_capacity)
 
     # ---- device identity -------------------------------------------------
 
@@ -979,6 +1004,8 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         None: no answer.
         """
         self.category_last_attempt[category] = time.monotonic()
+        if category == "battery":
+            self._battery_wanted = False  # one attempt per order not followed
         try:
             result = await getattr(self.api, CATEGORY_REQUESTS[category])(timeout=timeout)
         except MarstekResponseError as err:
@@ -1452,6 +1479,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 return
             if mode_read:
                 self._checked_contradiction = contradiction
+                self._want_battery_flags(contradiction)
         elif contradiction is None and es_read:
             self._checked_contradiction = None
         if scheduled and not first and self._force_since is None:

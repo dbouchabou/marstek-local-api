@@ -156,7 +156,7 @@ def test_silent_battery_left_out_of_the_system_state_of_charge(tmp_path, monkeyp
         batteries[0].frozen_until = 1e12
         await asyncio.sleep(500)
         aggregates = system.data["aggregates"]
-        assert aggregates["average_soc"] == 20 and aggregates["total_remaining_capacity"] == 2560
+        assert aggregates["average_soc"] == 20 and aggregates["total_remaining_capacity"] == 1024
     scenario(tmp_path, monkeypatch, run, n=2)
 
 

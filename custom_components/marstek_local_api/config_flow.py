@@ -492,8 +492,8 @@ class OptionsFlow(config_entries.OptionsFlow):
           ``ct_phase_*_power`` and ``ct_total_power`` sensors stop
           refreshing.
 
-        The other reads (ES.GetStatus at every poll, Bat.GetStatus every 5
-        polls) are unchanged.
+        The other reads (ES.GetStatus at every poll, Bat.GetStatus every
+        hour at most) are unchanged.
         """
         if user_input is not None:
             return self.async_create_entry(

@@ -80,8 +80,7 @@ SENSOR_TYPES: tuple[MarstekSensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
         device_class=SensorDeviceClass.ENERGY_STORAGE,
         state_class=SensorStateClass.MEASUREMENT,
-        value_fn=lambda data: _wh_to_kwh(data.get("battery", {}).get("bat_capacity")),
-        category="battery",
+        coordinator_fn=lambda coordinator: _wh_to_kwh(coordinator.remaining_capacity),
     ),
     MarstekSensorEntityDescription(
         key="battery_rated_capacity",

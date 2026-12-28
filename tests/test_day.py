@@ -97,7 +97,7 @@ def test_days(tmp_path, monkeypatch, scan):
         assert min(gaps.values()) >= 1.99, report
         assert st["accepte_apres_29s"] == 0, report
         assert all(t.closed for t in loop.transports) and tasks_max < 80, report
-        assert worst["es"] <= 5 * max(scan, 60) and max(worst[k] for k in ("battery", "em", "mode")) < 1500, report
+        assert worst["es"] <= 5 * max(scan, 60) and max(worst["em"], worst["mode"]) < 1500 and worst["battery"] < 6000, report
         assert st["mode_faux"] < 0.01 * st["echant"], report
         lost = [str(x.get("exception") or x.get("message")) for x in loop.errors]
         assert not [m for m in lost if "did not answer" not in m and "not sent" not in m], lost
