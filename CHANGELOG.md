@@ -4,6 +4,30 @@ Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Ma
 version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [Remplacer une batterie]
+
+### Ajouté
+- Options, « Remplacer une batterie » : on choisit la batterie remplacée, puis l'adresse de la nouvelle
+  (par défaut l'adresse actuelle, où la nouvelle batterie répond peut-être déjà). La nouvelle batterie
+  prend la place de l'ancienne : `entity_id`, `device_id`, noms, pièces, étiquettes, entités désactivées,
+  historique, options et automatisations sont conservés, pour les batteries comme pour « Marstek System ».
+  Aussi pour une entrée à une seule batterie.
+- Totaux « Marstek System » sans saut : les dernières valeurs de l'ancienne batterie sont oubliées, la
+  nouvelle part de ses propres compteurs et n'ajoute que ce qu'elle mesure ensuite.
+- Tout ou rien, un seul rechargement. Refus sans aucune modification si la nouvelle batterie ne répond pas,
+  ne donne pas de MAC, est déjà configurée, est la même que l'ancienne, ou si Home Assistant a encore un
+  appareil ou des entités à son nom (à supprimer d'abord).
+
+### Modifié
+- L'alerte d'identité et le refus de « Modifier l'IP » renvoient vers « Remplacer une batterie ». L'alerte
+  est effacée par le remplacement.
+
+### À savoir
+- Les compteurs d'énergie propres à la batterie deviennent ceux de la nouvelle : s'ils sont plus bas, Home
+  Assistant y voit une remise à zéro.
+- Sans nom choisi, le nom par défaut suit les 4 derniers caractères de la nouvelle MAC ; les `entity_id`
+  ne changent pas.
+
 ## [Lot 4 — configuration, services et CI]
 
 ### Corrigé
