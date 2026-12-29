@@ -1,18 +1,20 @@
 """Config flow for Marstek Local API integration."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant import config_entries
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
-from homeassistant.data_entry_flow import FlowResult
+from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 
 from .api import MarstekAPIError, MarstekUDPClient
@@ -31,27 +33,91 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-STEP_USER_DATA_SCHEMA = vol.Schema(
-    {
-        vol.Optional(CONF_HOST): str,
-        vol.Optional(CONF_PORT, default=DEFAULT_PORT): int,
-    }
-)
+DISCOVER_ALL = "__all__"
+MANUAL = "manual"
 
 
-def _entry_device(host: str, port: int, source: dict[str, Any], model: str | None) -> dict[str, Any]:
-    """Configuration of one battery: one-battery entry data, or an item of a list.
+def _address_schema(host: Any = vol.UNDEFINED, port: int = DEFAULT_PORT) -> vol.Schema:
+    """Address form, shared by every step asking for one."""
+    return vol.Schema(
+        {
+            vol.Required(CONF_HOST, default=host): cv.string,
+            vol.Optional(CONF_PORT, default=port): vol.All(
+                vol.Coerce(int), vol.Range(min=1, max=65535)
+            ),
+        }
+    )
 
-    ``source``: a validate_input result or a discovered device (MACs, firmware).
-    """
+
+def _entry_device(
+    host: str, port: int, macs: Mapping[str, Any], model: str | None, firmware: int | None
+) -> dict[str, Any]:
+    """Configuration of one battery: one-battery entry data, or an item of a list."""
     return {
         CONF_HOST: host,
         CONF_PORT: port,
-        "wifi_mac": source.get("wifi_mac"),
-        "ble_mac": source.get("ble_mac"),
+        "wifi_mac": macs.get("wifi_mac"),
+        "ble_mac": macs.get("ble_mac"),
         "device": model,
-        "firmware": source.get("firmware"),
+        "firmware": firmware,
     }
+
+
+def _entry_devices(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Configured batteries of an entry, a one-battery entry being a list of one."""
+    return [dict(device) for device in data.get(CONF_DEVICES, [data])]
+
+
+def _save_devices(hass: HomeAssistant, entry: ConfigEntry, devices: list[dict[str, Any]]) -> None:
+    """Store the batteries in the form the entry already has; its listener reloads it."""
+    data = {**entry.data, CONF_DEVICES: devices} if CONF_DEVICES in entry.data else devices[0]
+    hass.config_entries.async_update_entry(entry, data=data)
+
+
+def _macs(device: Mapping[str, Any]) -> set[str]:
+    """Known MAC addresses (Bluetooth, Wi-Fi) of a battery."""
+    return {format_mac(device[key]) for key in ("ble_mac", "wifi_mac") if device.get(key)}
+
+
+def _find_battery(hass: HomeAssistant, battery: Mapping[str, Any]) -> tuple[ConfigEntry, int] | None:
+    """Entry and index of an already configured battery, whatever the entry.
+
+    By MAC, else by address: a replaced battery still configured under its
+    former MAC is not offered as a new one.
+    """
+    configured = [
+        (entry, index, device)
+        for entry in hass.config_entries.async_entries(DOMAIN, include_ignore=False)
+        for index, device in enumerate(_entry_devices(entry.data))
+    ]
+    macs = _macs(battery)
+    by_mac = [(entry, index) for entry, index, device in configured if macs & _macs(device)]
+    by_host = [
+        (entry, index)
+        for entry, index, device in configured
+        if device[CONF_HOST] == battery[CONF_HOST]
+    ]
+    return next(iter(by_mac + by_host), None)
+
+
+def _move_battery(
+    devices: list[dict[str, Any]], index: int, answered: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Battery ``index`` at the address where it answered.
+
+    A battery configured at that address takes the former one: the router
+    swapped them, and two batteries never share an address.
+    """
+    former = {key: devices[index][key] for key in (CONF_HOST, CONF_PORT) if key in devices[index]}
+    moved = {CONF_HOST: answered[CONF_HOST], CONF_PORT: answered[CONF_PORT]}
+    if answered["firmware"]:
+        moved["firmware"] = answered["firmware"]
+    return [
+        {**device, **moved} if position == index
+        else {**device, **former} if device[CONF_HOST] == answered[CONF_HOST]
+        else device
+        for position, device in enumerate(devices)
+    ]
 
 
 def _device_label(device: dict[str, Any]) -> str:
@@ -81,32 +147,61 @@ async def discover_batteries(hass: HomeAssistant) -> list[dict[str, Any]]:
     return devices
 
 
-async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
-    """Validate the user input allows us to connect (temporary ephemeral socket)."""
-    target_port = data.get(CONF_PORT, DEFAULT_PORT)
-    api = MarstekUDPClient(hass, data.get(CONF_HOST), remote_port=target_port)
+async def _discover_new_batteries(hass: HomeAssistant) -> dict[str, dict[str, Any]]:
+    """Discovered batteries not configured yet, by MAC."""
+    found = {
+        device["mac"]: _entry_device(
+            device["ip"], DEFAULT_PORT, device, device["name"], device.get("firmware")
+        )
+        for device in await discover_batteries(hass)
+    }
+    return {mac: battery for mac, battery in found.items() if _find_battery(hass, battery) is None}
 
+
+def _battery_choice(batteries: Mapping[str, Mapping[str, Any]], **first: str) -> vol.Schema:
+    """Choice of a discovered battery or of the manual entry."""
+    labels = {mac: f"{b['device']} ({b[CONF_HOST]})" for mac, b in batteries.items()}
+    return vol.Schema(
+        {vol.Required("device"): vol.In({**first, **labels, MANUAL: "Manual IP entry"})}
+    )
+
+
+async def validate_input(hass: HomeAssistant, data: Mapping[str, Any]) -> dict[str, Any]:
+    """Battery answering at an address (temporary ephemeral socket)."""
+    host = data[CONF_HOST].strip()
+    if not host:  # a client without host would broadcast
+        raise CannotConnect("Empty host")
+    api = MarstekUDPClient(hass, host, remote_port=data[CONF_PORT])
     try:
         await api.connect()
-
-        device_info = await api.get_device_info()
-
-        if not device_info:
-            raise CannotConnect("Failed to get device information")
-
-        return {
-            "title": f"{device_info.get('device', 'Marstek Device')} ({device_key(device_info) or 'Unknown'})",
-            "device": device_info.get("device"),
-            "firmware": device_info.get("ver"),
-            "wifi_mac": device_info.get("wifi_mac"),
-            "ble_mac": device_info.get("ble_mac"),
-        }
-
+        info = await api.get_device_info()
     except MarstekAPIError as err:
         _LOGGER.error("Error connecting to Marstek device: %s", err)
         raise CannotConnect from err
     finally:
         await api.disconnect()
+    if not info:
+        raise CannotConnect("Failed to get device information")
+    return _entry_device(host, data[CONF_PORT], info, info.get("device"), info.get("ver"))
+
+
+async def _async_read_battery(
+    hass: HomeAssistant, address: Mapping[str, Any], errors: dict[str, str]
+) -> dict[str, Any] | None:
+    """validate_input, or None with the error of the form filled."""
+    try:
+        return await validate_input(hass, address)
+    except CannotConnect:
+        errors["base"] = "cannot_connect"
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Unexpected error reading the battery at %s", address[CONF_HOST])
+        errors["base"] = "unknown"
+    return None
+
+
+def _battery_title(battery: Mapping[str, Any]) -> str:
+    """Entry title of a battery found by its address."""
+    return f"{battery['device'] or 'Marstek Device'} ({device_key(battery) or 'Unknown'})"
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -116,172 +211,99 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def __init__(self) -> None:
         """Initialize the config flow."""
-        self._discovered_devices: list[dict] = []
+        self._discovered: dict[str, dict[str, Any]] = {}
+        self._dhcp_battery: dict[str, Any] = {}
+
+    async def _async_create(self, title: str, data: dict[str, Any]) -> ConfigFlowResult:
+        """Create the entry unless one of its batteries is already configured."""
+        batteries = _entry_devices(data)
+        if any(_find_battery(self.hass, battery) for battery in batteries):
+            raise AbortFlow("already_configured")
+        unique_id = "_".join(sorted({b["ble_mac"] for b in batteries if b["ble_mac"]}))
+        # A pending DHCP card of the same battery must not block the user.
+        await self.async_set_unique_id(unique_id or None, raise_on_progress=False)
+        self._abort_if_unique_id_configured()
+        return self.async_create_entry(title=title, data=data)
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Handle the initial step."""
         return await self.async_step_discovery()
 
     async def async_step_discovery(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Handle discovery of devices.
-
-        With per-entry sockets, discovery uses its own temporary ephemeral
-        socket. No need to pause active clients first — they listen on
-        different ports and don't see our broadcast traffic.
-        """
-        errors = {}
-
+    ) -> ConfigFlowResult:
+        """Choice among the discovered batteries that are not configured yet."""
         if user_input is None:
-            self._discovered_devices = await discover_batteries(self.hass)
-            if not self._discovered_devices:
+            self._discovered = await _discover_new_batteries(self.hass)
+            if not self._discovered:
                 return await self.async_step_manual()
-
-            devices_list = {}
-
-            if len(self._discovered_devices) > 1:
-                devices_list["__all__"] = f"All devices ({len(self._discovered_devices)} batteries)"
-
-            for device in self._discovered_devices:
-                mac = device["mac"]
-                devices_list[mac] = f"{device['name']} ({device['ip']})"
-                _LOGGER.debug("Adding device to list: %s (%s) MAC: %s", device['name'], device['ip'], mac)
-
-            _LOGGER.info("Built device list with %d device(s)", len(devices_list))
-
-            devices_list["manual"] = "Manual IP entry"
-
+            count = len(self._discovered)
+            first = {DISCOVER_ALL: f"All devices ({count} batteries)"} if count > 1 else {}
             return self.async_show_form(
-                step_id="discovery",
-                data_schema=vol.Schema(
-                    {
-                        vol.Required("device"): vol.In(devices_list),
-                    }
-                ),
-                errors=errors,
+                step_id="discovery", data_schema=_battery_choice(self._discovered, **first)
             )
 
         selected = user_input["device"]
-
-        if selected == "manual":
+        if selected == MANUAL:
             return await self.async_step_manual()
-
-        if selected == "__all__":
-            all_ble_macs = sorted(
-                {d["ble_mac"] for d in self._discovered_devices if d.get("ble_mac")}
+        if selected == DISCOVER_ALL:
+            return await self._async_create(
+                f"Marstek System ({len(self._discovered)} batteries)",
+                {CONF_DEVICES: list(self._discovered.values())},
             )
-            unique_id = "_".join(all_ble_macs)
-
-            if not unique_id:
-                _LOGGER.debug("No BLE MACs found during multi-device selection; skipping duplicate guard")
-            else:
-                await self.async_set_unique_id(unique_id)
-                self._abort_if_unique_id_configured()
-
-            return self.async_create_entry(
-                title=f"Marstek System ({len(self._discovered_devices)} batteries)",
-                data={
-                    CONF_DEVICES: [
-                        _entry_device(d["ip"], DEFAULT_PORT, d, d["name"])
-                        for d in self._discovered_devices
-                    ],
-                },
-            )
-
-        device = next((d for d in self._discovered_devices if d["mac"] == selected), None)
-
-        if not device:
-            errors["base"] = "device_not_found"
-            return self.async_show_form(step_id="discovery", errors=errors)
-
-        unique_id = device.get("ble_mac")
-        if not unique_id:
-            _LOGGER.debug("Device %s missing BLE MAC; continuing without duplicate guard", device.get("ip"))
-        else:
-            await self.async_set_unique_id(unique_id)
-            self._abort_if_unique_id_configured()
-
-        return self.async_create_entry(
-            title=f"{device['name']} ({device['ip']})",
-            data=_entry_device(device["ip"], DEFAULT_PORT, device, device["name"]),
-        )
+        battery = self._discovered[selected]
+        return await self._async_create(f"{battery['device']} ({battery[CONF_HOST]})", battery)
 
     async def async_step_manual(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Handle manual IP entry."""
-        errors = {}
-
+        errors: dict[str, str] = {}
         if user_input is not None:
-            try:
-                info = await validate_input(self.hass, user_input)
-
-                unique_id = info.get("ble_mac")
-                if not unique_id:
-                    _LOGGER.debug("Manual setup for host %s missing BLE MAC; skipping duplicate guard", user_input.get(CONF_HOST))
-                else:
-                    await self.async_set_unique_id(unique_id)
-                    self._abort_if_unique_id_configured()
-
-                return self.async_create_entry(
-                    title=info["title"],
-                    data=_entry_device(
-                        user_input[CONF_HOST], user_input[CONF_PORT], info, info["device"]
-                    ),
-                )
-
-            except CannotConnect:
-                errors["base"] = "cannot_connect"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception")
-                errors["base"] = "unknown"
-
-        return self.async_show_form(
-            step_id="manual",
-            data_schema=STEP_USER_DATA_SCHEMA,
-            errors=errors,
-        )
+            battery = await _async_read_battery(self.hass, user_input, errors)
+            if battery is not None:
+                return await self._async_create(_battery_title(battery), battery)
+        return self.async_show_form(step_id="manual", data_schema=_address_schema(), errors=errors)
 
     async def async_step_dhcp(
         self, discovery_info: DhcpServiceInfo
-    ) -> FlowResult:
-        """Handle DHCP discovery."""
+    ) -> ConfigFlowResult:
+        """A battery got an address: follow a configured one, offer a new one."""
         host = discovery_info.ip
+        lease = {CONF_HOST: host, "wifi_mac": discovery_info.macaddress}
+        if known := _find_battery(self.hass, lease):
+            entry, index = known
+            device = _entry_devices(entry.data)[index]
+            if device[CONF_HOST] == host and _macs(lease) & _macs(device):
+                # Nothing to learn: no request added to the ones of its clock.
+                return self.async_abort(reason="already_configured")
 
-        try:
-            info = await validate_input(self.hass, {CONF_HOST: host, CONF_PORT: DEFAULT_PORT})
+        errors: dict[str, str] = {}
+        address = {CONF_HOST: host, CONF_PORT: DEFAULT_PORT}
+        battery = await _async_read_battery(self.hass, address, errors)
+        if battery is None:
+            return self.async_abort(reason=errors["base"])
+        if known := _find_battery(self.hass, battery):
+            entry, index = known
+            devices = _entry_devices(entry.data)
+            if devices[index][CONF_HOST] != host:
+                _save_devices(self.hass, entry, _move_battery(devices, index, battery))
+            return self.async_abort(reason="already_configured")
 
-            unique_id = info.get("ble_mac")
-            if not unique_id:
-                _LOGGER.debug("DHCP discovery for host %s missing BLE MAC; skipping duplicate guard", host)
-            else:
-                await self.async_set_unique_id(unique_id)
-                self._abort_if_unique_id_configured(updates={CONF_HOST: host})
-
-            self.context["title_placeholders"] = {"name": info["title"]}
-            self.context["device_info"] = _entry_device(host, DEFAULT_PORT, info, info["device"])
-
-            return await self.async_step_discovery_confirm()
-
-        except CannotConnect:
-            return self.async_abort(reason="cannot_connect")
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.exception("Unexpected exception during DHCP discovery")
-            return self.async_abort(reason="unknown")
+        await self.async_set_unique_id(battery["ble_mac"])
+        self._abort_if_unique_id_configured()  # ignored by the user
+        self._dhcp_battery = battery
+        self.context["title_placeholders"] = {"name": _battery_title(battery)}
+        return await self.async_step_discovery_confirm()
 
     async def async_step_discovery_confirm(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Confirm discovery."""
         if user_input is not None:
-            device_info = self.context["device_info"]
-            return self.async_create_entry(
-                title=self.context["title_placeholders"]["name"],
-                data=device_info,
-            )
+            return await self._async_create(_battery_title(self._dhcp_battery), self._dhcp_battery)
 
         return self.async_show_form(
             step_id="discovery_confirm",
@@ -291,112 +313,67 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     @staticmethod
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Get the options flow for this handler."""
-        return OptionsFlow(config_entry)
+        return OptionsFlow()
 
 
 class OptionsFlow(config_entries.OptionsFlow):
     """Handle options flow for Marstek Local API."""
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialise the options flow.
+    def __init__(self) -> None:
+        """Initialise the options flow."""
+        self._discovered: dict[str, dict[str, Any]] = {}
+        self._edited = 0  # index of the battery whose address is edited
 
-        Note: do NOT assign self.config_entry here. In HA 2024.12+ the base
-        class exposes it as a read-only property; assigning raises AttributeError
-        and breaks the Configure button (500 Internal Server Error).
-        """
-        self._devices: list[dict[str, Any]] = list(config_entry.data.get(CONF_DEVICES, []))
-        self._discovered_devices: list[dict[str, Any]] = []
-        # Index of the device being edited in the two-step Edit-IP flow.
-        # None means single-device entry (the form edits config_entry.data
-        # directly). Set by async_step_edit_device_ip, consumed by
-        # async_step_edit_device_ip_form.
-        self._edit_device_index: int | None = None
+    @property
+    def _devices(self) -> list[dict[str, Any]]:
+        """Configured batteries, as they are now."""
+        return _entry_devices(self.config_entry.data)
 
-    def _device_options(self) -> dict[int, str]:
+    def _device_field(self) -> dict[vol.Marker, Any]:
         """Choice of a battery: its index and its label."""
         return {
-            index: f"{_device_label(device)} "
-                   f"({device.get(CONF_HOST)}:{device.get(CONF_PORT, DEFAULT_PORT)})"
-            for index, device in enumerate(self._devices)
+            vol.Required("device", default=0): vol.In(
+                {
+                    index: f"{_device_label(device)} "
+                           f"({device[CONF_HOST]}:{device.get(CONF_PORT, DEFAULT_PORT)})"
+                    for index, device in enumerate(self._devices)
+                }
+            )
         }
 
-    def _save_devices(self, devices: list[dict[str, Any]]) -> None:
-        """Store the new battery list of a multi-battery entry."""
-        self.hass.config_entries.async_update_entry(
-            self.config_entry, data={**self.config_entry.data, CONF_DEVICES: devices}
-        )
-        self._devices = devices
+    def _finish(self, **options: Any) -> ConfigFlowResult:
+        """Close the flow: these options change, the others are kept."""
+        return self.async_create_entry(title="", data={**self.config_entry.options, **options})
 
-    def _options_preserving(self, **overrides: Any) -> dict[str, Any]:
-        """Return a fresh options dict that preserves existing values.
+    def _finish_devices(self, devices: list[dict[str, Any]]) -> ConfigFlowResult:
+        """Store the batteries and close the flow."""
+        _save_devices(self.hass, self.config_entry, devices)
+        return self._finish()
 
-        async_create_entry(title="", data=<X>) writes <X> to entry.options
-        wholesale. Passing {} silently wipes scan_interval, request_delay, etc.
-        Use this helper everywhere we close an action with no option change.
-        """
-        merged = dict(self.config_entry.options)
-        merged.update(overrides)
-        return merged
+    def _add_battery(
+        self, battery: dict[str, Any], errors: dict[str, str]
+    ) -> ConfigFlowResult | None:
+        """Add a battery, or None with the error of the form filled."""
+        if _find_battery(self.hass, battery) is not None:
+            errors["base"] = "device_already_configured"
+            return None
+        return self._finish_devices([*self._devices, battery])
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Entry-point for options flow; present available actions."""
-        actions: dict[str, str] = {
-            "scan_interval": "Adjust update interval",
-            "request_delay": "Adjust per-device request delay",
-            "max_failures": "Adjust failure threshold (circuit breaker)",
-            "poll_settings": "Adjust which API calls to poll",
-        }
-
-        if self._devices or self.config_entry.data.get(CONF_HOST):
-            actions["edit_device_ip"] = "Edit device IP / port"
-
-        if self._devices:
-            actions.update(
-                {
-                    "rename_device": "Rename a device",
-                    "remove_device": "Remove a device",
-                    "add_device": "Add a device",
-                }
-            )
-
-        if user_input is not None:
-            action = user_input["action"]
-            if action == "scan_interval":
-                return await self.async_step_scan_interval()
-            if action == "request_delay":
-                return await self.async_step_request_delay()
-            if action == "max_failures":
-                return await self.async_step_max_failures()
-            if action == "poll_settings":
-                return await self.async_step_poll_settings()
-            if action == "edit_device_ip":
-                # Always reset the selector so a previous edit doesn't
-                # leak its target into a new edit session.
-                self._edit_device_index = None
-                return await self.async_step_edit_device_ip()
-            if action == "rename_device":
-                return await self.async_step_rename_device()
-            if action == "remove_device":
-                return await self.async_step_remove_device()
-            if action == "add_device":
-                return await self.async_step_add_device()
-
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema({vol.Required("action"): vol.In(actions)}),
-        )
+    ) -> ConfigFlowResult:
+        """Menu of the available actions (one step each)."""
+        actions = ["scan_interval", "request_delay", "max_failures", "poll_settings", "edit_device_ip"]
+        if CONF_DEVICES in self.config_entry.data:
+            actions += ["rename_device", "remove_device", "add_device"]
+        return self.async_show_menu(step_id="init", menu_options=actions)
 
     async def async_step_scan_interval(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Adjust polling interval."""
         if user_input is not None:
-            return self.async_create_entry(
-                title="",
-                data=self._options_preserving(scan_interval=user_input["scan_interval"]),
-            )
+            return self._finish(**user_input)
 
         return self.async_show_form(
             step_id="scan_interval",
@@ -414,7 +391,7 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_request_delay(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Adjust the minimum delay between consecutive API commands.
 
         Higher values reduce UDP burst pressure on the battery firmware, which
@@ -422,10 +399,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         change takes effect on the next coordinator reload (automatic on save).
         """
         if user_input is not None:
-            return self.async_create_entry(
-                title="",
-                data=self._options_preserving(request_delay=user_input["request_delay"]),
-            )
+            return self._finish(**user_input)
 
         return self.async_show_form(
             step_id="request_delay",
@@ -443,7 +417,7 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_max_failures(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Adjust how many consecutive failures trip the circuit breaker.
 
         When a battery's command fails N times in a row, the client is
@@ -453,10 +427,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         0 = breaker disabled (legacy behavior).
         """
         if user_input is not None:
-            return self.async_create_entry(
-                title="",
-                data=self._options_preserving(max_failures=user_input["max_failures"]),
-            )
+            return self._finish(**user_input)
 
         return self.async_show_form(
             step_id="max_failures",
@@ -474,7 +445,7 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_poll_settings(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
+    ) -> ConfigFlowResult:
         """Toggle which API calls are polled in the medium tier.
 
         Two independent toggles:
@@ -496,13 +467,7 @@ class OptionsFlow(config_entries.OptionsFlow):
         hour at most) are unchanged.
         """
         if user_input is not None:
-            return self.async_create_entry(
-                title="",
-                data=self._options_preserving(
-                    poll_mode=user_input["poll_mode"],
-                    poll_em=user_input["poll_em"],
-                ),
-            )
+            return self._finish(**user_input)
 
         return self.async_show_form(
             step_id="poll_settings",
@@ -526,187 +491,79 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_edit_device_ip(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Step 1 of Edit IP: pick which device to edit.
+    ) -> ConfigFlowResult:
+        """Edit IP, step 1: which battery (skipped when the entry has only one).
 
-        The HA config-flow UI is not reactive on the client side: defaults
-        are baked into the rendered form. If host/port live on the same
-        form as the device selector, switching the selector does NOT
-        refresh the host/port fields — they remain stuck on the first
-        device's values, making editing the 2nd/3rd device impossible
-        without manually retyping the IP.
-
-        Solution: split into two steps. Step 1 (this one) only selects the
-        device; step 2 (``edit_device_ip_form``) renders host/port with
-        defaults sourced from the *selected* device.
-
-        For single-device entries, there is nothing to pick — we skip
-        directly to step 2 with ``_edit_device_index = None``.
+        A separate step, because a form does not refresh its defaults when
+        another battery is selected.
         """
-        is_multi = bool(self._devices)
-
-        if not is_multi:
-            self._edit_device_index = None
-            return await self.async_step_edit_device_ip_form()
-
-        if user_input is not None:
-            try:
-                idx = int(user_input["device"])
-            except (TypeError, ValueError):
-                idx = -1
-            if idx < 0 or idx >= len(self._devices):
-                return self.async_abort(reason="device_not_found")
-            self._edit_device_index = idx
-            return await self.async_step_edit_device_ip_form()
-
-        return self.async_show_form(
-            step_id="edit_device_ip",
-            data_schema=vol.Schema(
-                {vol.Required("device", default=0): vol.In(self._device_options())}
-            ),
-        )
+        if user_input is None and CONF_DEVICES in self.config_entry.data:
+            return self.async_show_form(
+                step_id="edit_device_ip", data_schema=vol.Schema(self._device_field())
+            )
+        self._edited = user_input["device"] if user_input else 0
+        return await self.async_step_edit_device_ip_form()
 
     async def async_step_edit_device_ip_form(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Step 2 of Edit IP: edit host/port for the device chosen in step 1.
-
-        ``_edit_device_index`` is set by the previous step (or None for a
-        single-device entry). Defaults for host/port reflect the actually
-        selected device, fixing the UX bug where the form was stuck on
-        the first device's values.
-        """
+    ) -> ConfigFlowResult:
+        """Edit IP, step 2: new address, saved if the right battery answers there."""
         errors: dict[str, str] = {}
-        is_multi = self._edit_device_index is not None
-
-        if is_multi:
-            target_index = self._edit_device_index
-            if target_index is None or target_index >= len(self._devices):
-                return self.async_abort(reason="device_not_found")
-            target = self._devices[target_index]
-        else:
-            target_index = None
-            target = dict(self.config_entry.data)
+        devices = self._devices
+        target = devices[self._edited]
+        host, port = target[CONF_HOST], target.get(CONF_PORT, DEFAULT_PORT)
 
         if user_input is not None:
-            new_host = user_input[CONF_HOST].strip()
-            new_port = user_input.get(CONF_PORT, DEFAULT_PORT)
-
-            current_host = target.get(CONF_HOST, target.get("host"))
-            current_port = target.get(CONF_PORT, target.get("port", DEFAULT_PORT))
-
-            # No-op (same host and port)
-            if current_host == new_host and current_port == new_port:
-                return self.async_create_entry(title="", data=self._options_preserving())
-
-            # Host clash inside the same multi-device entry
-            if is_multi:
-                for idx, d in enumerate(self._devices):
-                    other_host = d.get(CONF_HOST, d.get("host"))
-                    if idx != target_index and other_host == new_host:
-                        errors[CONF_HOST] = "host_already_configured"
-                        break
-
-            # Validate connectivity and confirm MAC match
-            if not errors:
-                try:
-                    info = await validate_input(
-                        self.hass, {CONF_HOST: new_host, CONF_PORT: new_port}
+            if (user_input[CONF_HOST].strip(), user_input[CONF_PORT]) == (host, port):
+                return self._finish()
+            answered = await _async_read_battery(self.hass, user_input, errors)
+            if answered is not None:
+                expected, received = _macs(target), _macs(answered)
+                recognised = bool(expected & received)
+                if not recognised and any(
+                    device[CONF_HOST] == answered[CONF_HOST]
+                    for index, device in enumerate(devices)
+                    if index != self._edited
+                ):
+                    errors[CONF_HOST] = "host_already_configured"
+                elif not recognised and expected and received:
+                    _LOGGER.warning(
+                        "Edit IP refused for %s: responded with MAC %s, expected %s. "
+                        "Use Remove + Add for a different device.",
+                        answered[CONF_HOST], device_key(answered), device_key(target),
                     )
-                except CannotConnect:
-                    errors["base"] = "cannot_connect"
-                except Exception:  # pylint: disable=broad-except
-                    _LOGGER.exception("Unexpected error validating new IP")
-                    errors["base"] = "unknown"
+                    errors["base"] = "mac_mismatch"
                 else:
-                    current_mac = device_key(target)
-                    new_mac = device_key(info)
-                    if current_mac and new_mac and current_mac != new_mac:
-                        _LOGGER.warning(
-                            "Edit IP refused for %s: responded with MAC %s, "
-                            "expected %s. Use Remove + Add for a different device.",
-                            new_host, new_mac, current_mac,
-                        )
-                        errors["base"] = "mac_mismatch"
-                    else:
-                        # Commit the data change. async_update_entry will fire
-                        # the registered update listener, which itself calls
-                        # async_reload — we DO NOT call async_reload ourselves
-                        # to avoid a double/triple-reload that previously made
-                        # this action take 30-45s.
-                        updated = {**target, CONF_HOST: new_host, CONF_PORT: new_port}
-                        if info.get("firmware"):
-                            updated["firmware"] = info["firmware"]
-                        if is_multi:
-                            updated_devices = list(self._devices)
-                            updated_devices[target_index] = updated
-                            self._save_devices(updated_devices)
-                        else:
-                            self.hass.config_entries.async_update_entry(
-                                self.config_entry, data=updated
-                            )
+                    return self._finish_devices(_move_battery(devices, self._edited, answered))
 
-                        return self.async_create_entry(
-                            title="", data=self._options_preserving()
-                        )
-
-        default_host = target.get(CONF_HOST, target.get("host", ""))
-        default_port = target.get(CONF_PORT, target.get("port", DEFAULT_PORT))
         return self.async_show_form(
             step_id="edit_device_ip_form",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_HOST, default=default_host): cv.string,
-                    vol.Optional(CONF_PORT, default=default_port): vol.All(
-                        vol.Coerce(int), vol.Range(min=1, max=65535)
-                    ),
-                }
-            ),
+            data_schema=_address_schema(host, port),
             errors=errors,
             description_placeholders={"device_name": _device_label(target)},
         )
 
     async def async_step_rename_device(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Rename an existing device in a multi-device configuration."""
-        if not self._devices:
-            return self.async_abort(reason="unknown")
-
+    ) -> ConfigFlowResult:
+        """Rename a battery ("device" stays the model: capabilities and scaling need it)."""
         errors: dict[str, str] = {}
-
-        device_options = self._device_options()
-
+        devices = self._devices
         if user_input is not None:
-            device_index = user_input["device"]
-            new_name: str = user_input["name"].strip()
-
-            if not new_name:
-                errors["name"] = "invalid_name"
-            elif device_index >= len(self._devices):
-                errors["base"] = "device_not_found"
-            else:
-                current_device = self._devices[device_index]
-                if _device_label(current_device) == new_name:
-                    return self.async_create_entry(title="", data=self._options_preserving())
-
-                updated_devices = list(self._devices)
-                # "device" stays the model: capabilities and scaling need it.
-                updated_devices[device_index] = {**current_device, "name": new_name}
-
-                self._save_devices(updated_devices)
-                return self.async_create_entry(title="", data=self._options_preserving())
-
-        default_index = 0
+            device, name = devices[user_input["device"]], user_input["name"].strip()
+            if name == _device_label(device):
+                return self._finish()
+            if name:
+                device["name"] = name
+                return self._finish_devices(devices)
+            errors["name"] = "invalid_name"
 
         return self.async_show_form(
             step_id="rename_device",
             data_schema=vol.Schema(
                 {
-                    vol.Required("device", default=default_index): vol.In(device_options),
-                    vol.Required(
-                        "name", default=_device_label(self._devices[default_index])
-                    ): cv.string,
+                    **self._device_field(),
+                    vol.Required("name", default=_device_label(devices[0])): cv.string,
                 }
             ),
             errors=errors,
@@ -714,165 +571,47 @@ class OptionsFlow(config_entries.OptionsFlow):
 
     async def async_step_remove_device(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Remove a device from a multi-device configuration."""
-        if not self._devices:
-            return self.async_abort(reason="unknown")
-
+    ) -> ConfigFlowResult:
+        """Remove a battery, never the last one."""
         errors: dict[str, str] = {}
-
-        if len(self._devices) <= 1:
+        devices = self._devices
+        if len(devices) == 1:
             errors["base"] = "cannot_remove_last_device"
-
-        device_options = self._device_options()
-
-        if user_input is not None:
-            if errors:
-                return self.async_show_form(
-                    step_id="remove_device",
-                    data_schema=vol.Schema(
-                        {
-                            vol.Required("device"): vol.In(device_options),
-                        }
-                    ),
-                    errors=errors,
-                )
-
-            device_index = user_input["device"]
-            if device_index >= len(self._devices):
-                errors["base"] = "device_not_found"
-            else:
-                updated_devices = [
-                    device
-                    for idx, device in enumerate(self._devices)
-                    if idx != device_index
-                ]
-                if not updated_devices:
-                    errors["base"] = "cannot_remove_last_device"
-                else:
-                    self._save_devices(updated_devices)
-                    return self.async_create_entry(title="", data=self._options_preserving())
+        elif user_input is not None:
+            del devices[user_input["device"]]
+            return self._finish_devices(devices)
 
         return self.async_show_form(
-            step_id="remove_device",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("device"): vol.In(device_options),
-                }
-            ),
-            errors=errors,
+            step_id="remove_device", data_schema=vol.Schema(self._device_field()), errors=errors
         )
 
     async def async_step_add_device(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Discover and add a new device to the configuration."""
-        if not self._devices:
-            return self.async_abort(reason="unknown")
-
+    ) -> ConfigFlowResult:
+        """Add a discovered battery."""
         errors: dict[str, str] = {}
-
         if user_input is None:
-            await self._async_discover_devices()
-
-        existing_macs = {key for key in map(device_key, self._devices) if key}
-        discovered_options: dict[str, str] = {}
-
-        for device in self._discovered_devices:
-            mac = device_key(device) or device.get("mac")
-            if mac and mac in existing_macs:
-                continue
-            discovered_options[device["mac"]] = f"{device['name']} ({device['ip']})"
-
-        discovered_options["manual"] = "Manual IP entry"
-
-        if user_input is not None:
-            selection = user_input["device"]
-
-            if selection == "manual":
-                return await self.async_step_add_device_manual()
-
-            device = next(
-                (item for item in self._discovered_devices if item["mac"] == selection),
-                None,
-            )
-            if not device:
-                errors["base"] = "device_not_found"
-            else:
-                if (
-                    device.get("ble_mac") in existing_macs
-                    or device.get("wifi_mac") in existing_macs
-                ):
-                    errors["base"] = "device_already_configured"
-                else:
-                    updated_devices = list(self._devices)
-                    updated_devices.append(
-                        _entry_device(device["ip"], DEFAULT_PORT, device, device["name"])
-                    )
-                    self._save_devices(updated_devices)
-                    return self.async_create_entry(title="", data=self._options_preserving())
-
+            self._discovered = await _discover_new_batteries(self.hass)
+        elif user_input["device"] == MANUAL:
+            return await self.async_step_add_device_manual()
+        elif result := self._add_battery(self._discovered[user_input["device"]], errors):
+            return result
         return self.async_show_form(
-            step_id="add_device",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("device"): vol.In(discovered_options),
-                }
-            ),
-            errors=errors,
+            step_id="add_device", data_schema=_battery_choice(self._discovered), errors=errors
         )
 
     async def async_step_add_device_manual(
         self, user_input: dict[str, Any] | None = None
-    ) -> FlowResult:
-        """Add a device via manual IP entry."""
-        if not self._devices:
-            return self.async_abort(reason="unknown")
-
+    ) -> ConfigFlowResult:
+        """Add a battery by its address."""
         errors: dict[str, str] = {}
-
         if user_input is not None:
-            try:
-                info = await validate_input(self.hass, user_input)
-
-                mac = device_key(info)
-                if mac and any(mac == device_key(device) for device in self._devices):
-                    errors["base"] = "device_already_configured"
-                else:
-                    updated_devices = list(self._devices)
-                    updated_devices.append(
-                        _entry_device(
-                            user_input[CONF_HOST],
-                            user_input.get(CONF_PORT, DEFAULT_PORT),
-                            info,
-                            info.get("device"),
-                        )
-                    )
-                    self._save_devices(updated_devices)
-                    return self.async_create_entry(title="", data=self._options_preserving())
-
-            except CannotConnect:
-                errors["base"] = "cannot_connect"
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception during manual device addition")
-                errors["base"] = "unknown"
-
+            battery = await _async_read_battery(self.hass, user_input, errors)
+            if battery is not None and (result := self._add_battery(battery, errors)):
+                return result
         return self.async_show_form(
-            step_id="add_device_manual",
-            data_schema=vol.Schema(
-                {
-                    vol.Required(CONF_HOST): cv.string,
-                    vol.Optional(CONF_PORT, default=DEFAULT_PORT): vol.All(
-                        vol.Coerce(int), vol.Range(min=1, max=65535)
-                    ),
-                }
-            ),
-            errors=errors,
+            step_id="add_device_manual", data_schema=_address_schema(), errors=errors
         )
-
-    async def _async_discover_devices(self) -> None:
-        """Discover the batteries (add_device step)."""
-        self._discovered_devices = await discover_batteries(self.hass)
 
 
 class CannotConnect(HomeAssistantError):

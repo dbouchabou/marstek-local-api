@@ -7,7 +7,7 @@ from datetime import time
 
 import voluptuous as vol
 
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
@@ -29,14 +29,6 @@ from .device_capabilities import max_power_w, schedule_slot_count
 from .ha_compat import device_config_entry_ids
 
 _LOGGER = logging.getLogger(__name__)
-
-SERVICES = (
-    SERVICE_REQUEST_SYNC,
-    SERVICE_SET_MANUAL_SCHEDULE,
-    SERVICE_SET_MANUAL_SCHEDULES,
-    SERVICE_CLEAR_MANUAL_SCHEDULES,
-    SERVICE_SET_PASSIVE_MODE,
-)
 
 SERVICE_REQUEST_SYNC_SCHEMA = vol.Schema(
     {
@@ -89,26 +81,25 @@ SERVICE_SET_PASSIVE_MODE_SCHEMA = vol.Schema(
 )
 
 
+def _not_loaded(target: str) -> str:
+    """Message for a target whose entry is not loaded: the caller may retry."""
+    return f"The Marstek integration is reloading or not loaded, nothing sent to {target}"
+
+
 def _device_entries(
     hass: HomeAssistant, device_id: str
 ) -> tuple[dr.DeviceEntry, list[MarstekConfigEntry]]:
     """A Home Assistant device and the loaded Marstek entries it belongs to."""
-    entries = loaded_entries(hass)
-    if not entries:
-        raise HomeAssistantError("Integration has no active entries")
     device_entry = dr.async_get(hass).async_get(device_id)
     if not device_entry:
         raise HomeAssistantError(f"Unknown device_id: {device_id}")
     entry_ids = device_config_entry_ids(device_entry)
-    if not entry_ids:
-        raise HomeAssistantError(
-            f"Device {device_id} is not associated with any Marstek config entry"
-        )
-    loaded = [entries[e] for e in entry_ids if e in entries]
+    if not any(entry.entry_id in entry_ids for entry in hass.config_entries.async_entries(DOMAIN)):
+        raise HomeAssistantError(f"Device {device_id} is not a Marstek device")
+    entries = loaded_entries(hass)
+    loaded = [entries[entry_id] for entry_id in entry_ids if entry_id in entries]
     if not loaded:
-        raise HomeAssistantError(
-            f"Device {device_id} is not part of an active Marstek config entry"
-        )
+        raise HomeAssistantError(_not_loaded(f"device {device_id}"))
     return device_entry, loaded
 
 
@@ -209,35 +200,36 @@ async def _async_write_slots(
     configs: list[dict],
     action: str,
 ) -> None:
-    """Write several manual slots, then read the mode back once."""
+    """Write several manual slots, then read the mode back once.
+
+    A refused slot does not prevent the next ones. A battery that does not
+    answer does: each slot would wait for its own timeouts.
+    """
+    slots = [config["manual_cfg"]["time_num"] for config in configs]
     failed_slots = []
-    for config in configs:
-        slot = config["manual_cfg"]["time_num"]
+    for position, config in enumerate(configs):
         try:
             await device_coordinator.async_set_mode(config, read_back=False)
         except HomeAssistantError as err:
-            _LOGGER.warning("Failed to %s slot %d: %s", action, slot, err)
-            failed_slots.append(slot)
+            _LOGGER.warning("Failed to %s slot %d: %s", action, slots[position], err)
+            if err.__cause__ is not None:  # no answer (a refusal has no cause)
+                failed_slots += slots[position:]
+                break
+            failed_slots.append(slots[position])
     device_coordinator.schedule_mode_read_back(MODE_MANUAL)
     if failed_slots:
         raise HomeAssistantError(f"Failed to {action} slots: {failed_slots}")
 
 
-async def async_setup_services(hass: HomeAssistant) -> None:
-    """Register integration level services."""
-
-    if hass.services.has_service(DOMAIN, SERVICE_REQUEST_SYNC):
-        return
+@callback
+def async_setup_services(hass: HomeAssistant) -> None:
+    """Register the services, once for all: they outlive a reload of the entries."""
 
     async def _async_request_sync(call: ServiceCall) -> None:
         """Trigger an on-demand full poll of the targeted entries."""
         entry_id: str | None = call.data.get("entry_id")
         device_id: str | None = call.data.get("device_id")
         entries = loaded_entries(hass)
-
-        if not entries:
-            _LOGGER.debug("Request sync skipped - integration has no active entries")
-            return
 
         if device_id:
             targets, battery = _device_target(hass, device_id)
@@ -246,11 +238,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 return
         elif entry_id:
             if entry_id not in entries:
-                _LOGGER.warning(
-                    "request_data_sync service received unknown entry_id: %s",
-                    entry_id,
-                )
-                return
+                known = hass.config_entries.async_get_entry(entry_id)
+                if known is None or known.domain != DOMAIN:
+                    raise HomeAssistantError(f"Unknown Marstek entry_id: {entry_id}")
+                raise HomeAssistantError(_not_loaded(f"entry {entry_id}"))
             targets = [entries[entry_id]]
         else:
             targets = list(entries.values())
@@ -327,17 +318,6 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         _async_set_passive_mode,
         schema=SERVICE_SET_PASSIVE_MODE_SCHEMA,
     )
-
-    for service in SERVICES:
-        _LOGGER.info("Registered service %s.%s", DOMAIN, service)
-
-
-async def async_unload_services(hass: HomeAssistant) -> None:
-    """Unregister integration level services."""
-    for service in SERVICES:
-        if hass.services.has_service(DOMAIN, service):
-            hass.services.async_remove(DOMAIN, service)
-            _LOGGER.debug("Unregistered service %s.%s", DOMAIN, service)
 
 
 async def _async_refresh_entry(entry: MarstekConfigEntry) -> None:

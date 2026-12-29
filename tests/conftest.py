@@ -17,7 +17,7 @@ from homeassistant.setup import async_setup_component  # noqa: E402
 
 import custom_components.marstek_local_api as integration  # noqa: E402
 from custom_components.marstek_local_api import coordinator as co  # noqa: E402
-from custom_components.marstek_local_api import api  # noqa: E402
+from custom_components.marstek_local_api import api, config_flow  # noqa: E402
 from fakes import FakeClient, FakeClock, VirtualTime  # noqa: E402
 
 
@@ -68,7 +68,8 @@ async def full_hass(tmp_path, monkeypatch):
     FakeClient.gates_at_start = {}
     FakeClient.silent_at_start = set()
     FakeClient.no_socket = set()
-    for module in (co, integration):
+    FakeClient.discovered = []
+    for module in (co, integration, config_flow):
         monkeypatch.setattr(module, "MarstekUDPClient", FakeClient, raising=False)
     yield instance
     await instance.async_stop(force=True)

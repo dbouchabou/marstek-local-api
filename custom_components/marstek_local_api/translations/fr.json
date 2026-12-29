@@ -1,14 +1,6 @@
 {
   "config": {
     "step": {
-      "user": {
-        "title": "Marstek Local API",
-        "description": "Configurer l'intégration Marstek Local API.",
-        "data": {
-          "host": "Hôte (adresse IP)",
-          "port": "Port UDP"
-        }
-      },
       "discovery": {
         "title": "Découverte des appareils Marstek",
         "description": "Choisissez une batterie découverte, sélectionnez « Tous les appareils » pour ajouter toutes les batteries dans une seule entrée, ou « Saisie manuelle » si votre batterie n'a pas été trouvée.",
@@ -31,13 +23,13 @@
     },
     "error": {
       "cannot_connect": "Impossible de se connecter à la batterie. Vérifiez l'adresse IP, le port et que l'appareil est joignable sur le réseau local.",
-      "device_not_found": "L'appareil sélectionné est introuvable.",
       "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
     },
     "abort": {
-      "already_configured": "Cet appareil Marstek est déjà configuré.",
+      "already_configured": "Cet appareil Marstek est déjà configuré, seul ou dans un système.",
       "cannot_connect": "Impossible de se connecter à la batterie.",
-      "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
+      "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails.",
+      "already_in_progress": "Cette batterie est déjà en cours de configuration dans une autre fenêtre."
     }
   },
   "options": {
@@ -45,8 +37,15 @@
       "init": {
         "title": "Options Marstek Local API",
         "description": "Choisissez une action à effectuer.",
-        "data": {
-          "action": "Action"
+        "menu_options": {
+          "scan_interval": "Régler l'intervalle de mise à jour",
+          "request_delay": "Régler le délai entre requêtes",
+          "max_failures": "Régler le seuil de défaillance (disjoncteur)",
+          "poll_settings": "Choisir les appels API interrogés",
+          "edit_device_ip": "Modifier l'IP / le port d'une batterie",
+          "rename_device": "Renommer une batterie",
+          "remove_device": "Supprimer une batterie",
+          "add_device": "Ajouter une batterie"
         }
       },
       "scan_interval": {
@@ -87,7 +86,7 @@
       },
       "edit_device_ip_form": {
         "title": "Modifier IP / port",
-        "description": "Modification de la batterie : {device_name}\n\nSaisissez la nouvelle adresse IP (et éventuellement le port UDP). Home Assistant vérifiera la connectivité ainsi que la correspondance du MAC de l'appareil qui répond avant d'enregistrer — cela évite de repointer accidentellement l'entrée vers une autre batterie.",
+        "description": "Modification de la batterie : {device_name}\n\nSaisissez la nouvelle adresse IP (et éventuellement le port UDP). Home Assistant vérifiera la connectivité ainsi que la correspondance du MAC de l'appareil qui répond avant d'enregistrer — cela évite de repointer accidentellement l'entrée vers une autre batterie. Si le routeur a échangé les adresses de deux batteries, saisissez la nouvelle adresse de l'une d'elles : l'autre prend son ancienne adresse.",
         "data": {
           "host": "Adresse IP",
           "port": "Port UDP"
@@ -103,14 +102,14 @@
       },
       "remove_device": {
         "title": "Supprimer une batterie",
-        "description": "Choisissez une batterie à retirer de cette entrée. Vous ne pouvez pas retirer le dernier appareil — supprimez l'intégration entière à la place.",
+        "description": "Choisissez une batterie à retirer de cette entrée. Vous ne pouvez pas retirer le dernier appareil — supprimez l'intégration entière à la place.\n\nLes totaux « Marstek System » appartiennent à un ensemble précis de batteries : après ce changement, ils sont recréés sous de nouvelles entités (les anciennes deviennent indisponibles), et les automatisations et tableaux de bord qui les utilisent sont à mettre à jour. Les entités de chaque batterie ne changent pas.",
         "data": {
           "device": "Batterie"
         }
       },
       "add_device": {
         "title": "Ajouter une batterie",
-        "description": "Choisissez une batterie nouvellement découverte, ou « Saisie manuelle » si elle n'a pas été détectée automatiquement.",
+        "description": "Choisissez une batterie nouvellement découverte, ou « Saisie manuelle » si elle n'a pas été détectée automatiquement.\n\nLes totaux « Marstek System » appartiennent à un ensemble précis de batteries : après ce changement, ils sont recréés sous de nouvelles entités (les anciennes deviennent indisponibles), et les automatisations et tableaux de bord qui les utilisent sont à mettre à jour. Les entités de chaque batterie ne changent pas.",
         "data": {
           "device": "Batterie"
         }
@@ -126,16 +125,11 @@
     },
     "error": {
       "cannot_connect": "Impossible de se connecter à la batterie à cette adresse IP. Vérifiez l'adresse, le port et que l'appareil est joignable sur le réseau local.",
-      "device_not_found": "L'appareil sélectionné est introuvable.",
       "host_already_configured": "Une autre batterie de cette entrée utilise déjà cette adresse IP.",
-      "device_already_configured": "Cette batterie est déjà configurée dans cette entrée.",
+      "device_already_configured": "Cette batterie est déjà configurée, dans cette entrée ou dans une autre.",
       "mac_mismatch": "L'appareil à cette IP a répondu avec un MAC différent de celui attendu. Pour pointer cette entrée vers une autre batterie, utilisez « Supprimer une batterie » puis « Ajouter une batterie ».",
       "invalid_name": "Le nom ne peut pas être vide.",
       "cannot_remove_last_device": "Vous ne pouvez pas retirer le dernier appareil. Supprimez l'entrée d'intégration à la place.",
-      "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
-    },
-    "abort": {
-      "device_not_found": "L'appareil sélectionné est introuvable.",
       "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
     }
   },

@@ -3,11 +3,13 @@ import asyncio
 import json
 
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 
-from custom_components.marstek_local_api import api
+from custom_components.marstek_local_api import api, services
 from custom_components.marstek_local_api.api import MarstekAPIError, MarstekUDPClient
 from custom_components.marstek_local_api.const import FIRST_POLL_TIMEOUT
 from custom_components.marstek_local_api.coordinator import _command_diagnostics
+from fakes import make
 
 HOST = "192.0.2.10"
 
@@ -393,3 +395,14 @@ async def test_error_answer_raises_a_response_error(battery):
     )
     with pytest.raises(MarstekResponseError, match="-32603"):
         await client.set_es_mode({"mode": "Auto"})
+
+
+async def test_silent_battery_stops_the_manual_slots(hass, battery, vtime):
+    """clear_manual_schedules: two windows for the first slot, not three minutes for ten."""
+    client, _transports = battery(never, request_delay=2.0)
+    device = make(hass, client)
+    slots = [services._manual_config(slot, "00:00", "00:00", 0, 0, 0) for slot in range(10)]
+    with pytest.raises(HomeAssistantError, match=r"slots: \[0, 1, 2, 3, 4, 5, 6, 7, 8, 9\]"):
+        await services._async_write_slots(device, slots, "clear schedules for")
+    assert vtime.elapsed() < 30
+    await device.async_stop()

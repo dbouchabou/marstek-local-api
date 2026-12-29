@@ -1,14 +1,6 @@
 {
   "config": {
     "step": {
-      "user": {
-        "title": "Marstek Local API",
-        "description": "Set up the Marstek Local API integration.",
-        "data": {
-          "host": "Host (IP address)",
-          "port": "UDP port"
-        }
-      },
       "discovery": {
         "title": "Marstek device discovery",
         "description": "Choose a discovered battery, select \"All devices\" to add every battery in one entry, or pick \"Manual IP entry\" if your battery wasn't found.",
@@ -31,13 +23,13 @@
     },
     "error": {
       "cannot_connect": "Could not connect to the battery. Check the IP address, the port, and that the device is reachable on the local network.",
-      "device_not_found": "The selected device could not be found.",
       "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
     },
     "abort": {
-      "already_configured": "This Marstek device is already configured.",
+      "already_configured": "This Marstek device is already configured, alone or in a system.",
       "cannot_connect": "Could not connect to the battery.",
-      "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
+      "unknown": "An unexpected error occurred. See the Home Assistant logs for details.",
+      "already_in_progress": "This battery is already being set up in another window."
     }
   },
   "options": {
@@ -45,8 +37,15 @@
       "init": {
         "title": "Marstek Local API options",
         "description": "Choose an action to perform.",
-        "data": {
-          "action": "Action"
+        "menu_options": {
+          "scan_interval": "Adjust update interval",
+          "request_delay": "Adjust per-device request delay",
+          "max_failures": "Adjust failure threshold (circuit breaker)",
+          "poll_settings": "Adjust which API calls to poll",
+          "edit_device_ip": "Edit device IP / port",
+          "rename_device": "Rename a device",
+          "remove_device": "Remove a device",
+          "add_device": "Add a device"
         }
       },
       "scan_interval": {
@@ -87,7 +86,7 @@
       },
       "edit_device_ip_form": {
         "title": "Edit device IP / port",
-        "description": "Editing battery: {device_name}\n\nEnter the new IP address (and optionally the UDP port). Home Assistant will verify connectivity and that the responding device has the same MAC address before saving — this prevents accidentally repointing the entry to a different battery.",
+        "description": "Editing battery: {device_name}\n\nEnter the new IP address (and optionally the UDP port). Home Assistant will verify connectivity and that the responding device has the same MAC address before saving — this prevents accidentally repointing the entry to a different battery. If the router swapped the addresses of two batteries, enter the new address of one of them: the other one takes its former address.",
         "data": {
           "host": "IP address",
           "port": "UDP port"
@@ -103,14 +102,14 @@
       },
       "remove_device": {
         "title": "Remove a device",
-        "description": "Pick a battery to remove from this entry. You cannot remove the last remaining device — delete the integration instead.",
+        "description": "Pick a battery to remove from this entry. You cannot remove the last remaining device — delete the integration instead.\n\nThe \"Marstek System\" totals belong to a given set of batteries: after this change they are created again as new entities (old ones become unavailable), so automations and dashboards using them must be updated. The entities of each battery do not change.",
         "data": {
           "device": "Battery"
         }
       },
       "add_device": {
         "title": "Add a device",
-        "description": "Choose a newly discovered battery, or pick \"Manual IP entry\" if your battery wasn't auto-discovered.",
+        "description": "Choose a newly discovered battery, or pick \"Manual IP entry\" if your battery wasn't auto-discovered.\n\nThe \"Marstek System\" totals belong to a given set of batteries: after this change they are created again as new entities (old ones become unavailable), so automations and dashboards using them must be updated. The entities of each battery do not change.",
         "data": {
           "device": "Battery"
         }
@@ -126,16 +125,11 @@
     },
     "error": {
       "cannot_connect": "Could not connect to the battery at this IP. Check the address, the port, and that the device is reachable on the local network.",
-      "device_not_found": "The selected device could not be found.",
       "host_already_configured": "Another battery in this entry already uses this IP address.",
-      "device_already_configured": "This battery is already configured in this entry.",
+      "device_already_configured": "This battery is already configured, in this entry or in another one.",
       "mac_mismatch": "The device at this IP responded with a different MAC than expected. To point this entry to a different battery, use \"Remove a device\" then \"Add a device\".",
       "invalid_name": "The name cannot be empty.",
       "cannot_remove_last_device": "You cannot remove the last device. Delete the integration entry instead.",
-      "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
-    },
-    "abort": {
-      "device_not_found": "The selected device could not be found.",
       "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
     }
   },
