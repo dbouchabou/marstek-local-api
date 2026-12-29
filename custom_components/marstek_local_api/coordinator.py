@@ -196,6 +196,11 @@ def _clean_mac(mac: str | None) -> str:
     return (mac or "").replace(":", "").lower()
 
 
+def identity_issue_id(key: str | None) -> str:
+    """Repair issue of a battery answering with another MAC."""
+    return f"identity_{_clean_mac(key)}"
+
+
 # ES.SetMode configuration block of each mode.
 _MODE_CFG_KEYS: dict[str, str] = {
     MODE_AUTO: "auto_cfg",
@@ -876,7 +881,7 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         answered = device_key(device_info)
         if not answered:
             return
-        issue_id = f"identity_{_clean_mac(self.device_id)}"
+        issue_id = identity_issue_id(self.device_id)
         if _clean_mac(answered) == _clean_mac(self.device_id):
             ir.async_delete_issue(self.hass, DOMAIN, issue_id)
             self._identity_reported = None
@@ -924,20 +929,25 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
             device_model=self.device_model,
             firmware_version=self.firmware_version,
         )
+        self._update_registry_version()
+        if self.config_entry:
+            self._store_version()
 
-        device_id = self.device_id
-        if device_id:
-            registry = dr.async_get(self.hass)
-            device = device_by_identifier(
-                registry, device_id, self.config_entry.entry_id if self.config_entry else None,
-            )
-            if device:
-                registry.async_update_device(
-                    device.id, sw_version=str(self.firmware_version), model=self.device_model,
-                )
-
-        if not self.config_entry:
+    def _update_registry_version(self) -> None:
+        """Show the current firmware and model on the Home Assistant device."""
+        if not self.device_id:
             return
+        registry = dr.async_get(self.hass)
+        device = device_by_identifier(
+            registry, self.device_id, self.config_entry.entry_id if self.config_entry else None,
+        )
+        if device:
+            registry.async_update_device(
+                device.id, sw_version=str(self.firmware_version), model=self.device_model,
+            )
+
+    def _store_version(self) -> None:
+        """Keep the current firmware and model in the config entry, without a reload."""
         new_data = dict(self.config_entry.data)
         if CONF_DEVICES in new_data:
             devices = []
@@ -1510,6 +1520,22 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         es_read = await self._fetch("es")
         if es_read is None:
             return
+        mode_read = await self._check_command(es_read)
+        if mode_read is None:
+            return
+        if scheduled and not first and self._force_since is None:
+            return
+        for category in self._due_categories():
+            if (category == "device" and first) or (category == "mode" and mode_read):
+                continue  # just read
+            if await self._fetch(category) is None:
+                return
+
+    async def _check_command(self, es_read: bool) -> bool | None:
+        """Read the mode if the power just read contradicts the last command.
+
+        True: read or refused. False: no need. None: no answer.
+        """
         contradiction = self._command_contradiction() if es_read and self.poll_mode else None
         known = contradiction == self._checked_contradiction
         # "idle" may last (full battery told to charge): one read, then the
@@ -1520,22 +1546,15 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         # lasting contradiction must not starve the other categories.
         self._half_read_allowed = not contradicted or contradiction == self._last_contradiction
         self._last_contradiction = contradiction
-        if contradicted:
-            mode_read = await self._fetch("mode")
-            if mode_read is None:
-                return
-            if mode_read:
-                self._checked_contradiction = contradiction
-                self._want_battery_flags(contradiction)
-        elif contradiction is None and es_read:
-            self._checked_contradiction = None
-        if scheduled and not first and self._force_since is None:
-            return
-        for category in self._due_categories():
-            if (category == "device" and first) or (category == "mode" and contradicted):
-                continue  # just read
-            if await self._fetch(category) is None:
-                return
+        if not contradicted:
+            if contradiction is None and es_read:
+                self._checked_contradiction = None
+            return False
+        mode_read = await self._fetch("mode")
+        if mode_read:
+            self._checked_contradiction = contradiction
+            self._want_battery_flags(contradiction)
+        return None if mode_read is None else True
 
 
 def _command_diagnostics(prefix: str, stats: dict[str, Any] | None) -> dict[str, Any]:

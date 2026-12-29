@@ -7,7 +7,7 @@ from datetime import time
 
 import voluptuous as vol
 
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
@@ -29,14 +29,6 @@ from .device_capabilities import max_power_w, schedule_slot_count
 from .ha_compat import device_config_entry_ids
 
 _LOGGER = logging.getLogger(__name__)
-
-SERVICES = (
-    SERVICE_REQUEST_SYNC,
-    SERVICE_SET_MANUAL_SCHEDULE,
-    SERVICE_SET_MANUAL_SCHEDULES,
-    SERVICE_CLEAR_MANUAL_SCHEDULES,
-    SERVICE_SET_PASSIVE_MODE,
-)
 
 SERVICE_REQUEST_SYNC_SCHEMA = vol.Schema(
     {
@@ -89,26 +81,25 @@ SERVICE_SET_PASSIVE_MODE_SCHEMA = vol.Schema(
 )
 
 
+def _not_loaded(target: str) -> str:
+    """Message for a target whose entry is not loaded: the caller may retry."""
+    return f"The Marstek integration is reloading or not loaded, nothing sent to {target}"
+
+
 def _device_entries(
     hass: HomeAssistant, device_id: str
 ) -> tuple[dr.DeviceEntry, list[MarstekConfigEntry]]:
     """A Home Assistant device and the loaded Marstek entries it belongs to."""
-    entries = loaded_entries(hass)
-    if not entries:
-        raise HomeAssistantError("Integration has no active entries")
     device_entry = dr.async_get(hass).async_get(device_id)
     if not device_entry:
         raise HomeAssistantError(f"Unknown device_id: {device_id}")
     entry_ids = device_config_entry_ids(device_entry)
-    if not entry_ids:
-        raise HomeAssistantError(
-            f"Device {device_id} is not associated with any Marstek config entry"
-        )
-    loaded = [entries[e] for e in entry_ids if e in entries]
+    if not any(entry.entry_id in entry_ids for entry in hass.config_entries.async_entries(DOMAIN)):
+        raise HomeAssistantError(f"Device {device_id} is not a Marstek device")
+    entries = loaded_entries(hass)
+    loaded = [entries[entry_id] for entry_id in entry_ids if entry_id in entries]
     if not loaded:
-        raise HomeAssistantError(
-            f"Device {device_id} is not part of an active Marstek config entry"
-        )
+        raise HomeAssistantError(_not_loaded(f"device {device_id}"))
     return device_entry, loaded
 
 
@@ -209,135 +200,90 @@ async def _async_write_slots(
     configs: list[dict],
     action: str,
 ) -> None:
-    """Write several manual slots, then read the mode back once."""
+    """Write several manual slots, then read the mode back once.
+
+    A refused slot does not prevent the next ones. A battery that does not
+    answer does: each slot would wait for its own timeouts.
+    """
+    slots = [config["manual_cfg"]["time_num"] for config in configs]
     failed_slots = []
-    for config in configs:
-        slot = config["manual_cfg"]["time_num"]
+    for position, config in enumerate(configs):
         try:
             await device_coordinator.async_set_mode(config, read_back=False)
         except HomeAssistantError as err:
-            _LOGGER.warning("Failed to %s slot %d: %s", action, slot, err)
-            failed_slots.append(slot)
+            _LOGGER.warning("Failed to %s slot %d: %s", action, slots[position], err)
+            if err.__cause__ is not None:  # no answer (a refusal has no cause)
+                failed_slots += slots[position:]
+                break
+            failed_slots.append(slots[position])
     device_coordinator.schedule_mode_read_back(MODE_MANUAL)
     if failed_slots:
         raise HomeAssistantError(f"Failed to {action} slots: {failed_slots}")
 
 
-async def async_setup_services(hass: HomeAssistant) -> None:
-    """Register integration level services."""
+def _sync_targets(hass: HomeAssistant, entry_id: str | None) -> list[MarstekConfigEntry]:
+    """Entries of a sync request naming no device: the given one, or all."""
+    entries = loaded_entries(hass)
+    if not entry_id:
+        return list(entries.values())
+    if entry_id in entries:
+        return [entries[entry_id]]
+    known = hass.config_entries.async_get_entry(entry_id)
+    if known is None or known.domain != DOMAIN:
+        raise HomeAssistantError(f"Unknown Marstek entry_id: {entry_id}")
+    raise HomeAssistantError(_not_loaded(f"entry {entry_id}"))
 
-    if hass.services.has_service(DOMAIN, SERVICE_REQUEST_SYNC):
-        return
 
-    async def _async_request_sync(call: ServiceCall) -> None:
-        """Trigger an on-demand full poll of the targeted entries."""
-        entry_id: str | None = call.data.get("entry_id")
-        device_id: str | None = call.data.get("device_id")
-        entries = loaded_entries(hass)
-
-        if not entries:
-            _LOGGER.debug("Request sync skipped - integration has no active entries")
+async def _async_request_sync(call: ServiceCall) -> None:
+    """Trigger an on-demand full poll of the targeted entries."""
+    if device_id := call.data.get("device_id"):
+        targets, battery = _device_target(call.hass, device_id)
+        if battery is not None:  # one battery: only that one is polled
+            await battery.async_sync()
             return
+    else:
+        targets = _sync_targets(call.hass, call.data.get("entry_id"))
+    await asyncio.gather(*(_async_refresh_entry(entry) for entry in targets))
 
-        if device_id:
-            targets, battery = _device_target(hass, device_id)
-            if battery is not None:  # one battery: only that one is polled
-                await battery.async_sync()
-                return
-        elif entry_id:
-            if entry_id not in entries:
-                _LOGGER.warning(
-                    "request_data_sync service received unknown entry_id: %s",
-                    entry_id,
-                )
-                return
-            targets = [entries[entry_id]]
-        else:
-            targets = list(entries.values())
 
-        await asyncio.gather(*(_async_refresh_entry(entry) for entry in targets))
+async def _async_set_manual_schedule(call: ServiceCall) -> None:
+    """Set a single manual mode schedule."""
+    device_coordinator = _resolve_device_coordinator(call.hass, call.data["device_id"])
+    config = _schedule_config(call.data)
+    _check_limits(device_coordinator, config)
+    await device_coordinator.async_set_mode(config)
 
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_REQUEST_SYNC,
-        _async_request_sync,
-        schema=SERVICE_REQUEST_SYNC_SCHEMA,
-    )
 
-    async def _async_set_manual_schedule(call: ServiceCall) -> None:
-        """Set a single manual mode schedule."""
-        device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
-        config = _schedule_config(call.data)
+async def _async_set_manual_schedules(call: ServiceCall) -> None:
+    """Set multiple manual mode schedules at once."""
+    device_coordinator = _resolve_device_coordinator(call.hass, call.data["device_id"])
+    configs = [_schedule_config(schedule) for schedule in call.data["schedules"]]
+    for config in configs:  # all checked before the first write
         _check_limits(device_coordinator, config)
-        await device_coordinator.async_set_mode(config)
-
-    async def _async_set_manual_schedules(call: ServiceCall) -> None:
-        """Set multiple manual mode schedules at once."""
-        device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
-        configs = [_schedule_config(schedule) for schedule in call.data["schedules"]]
-        for config in configs:  # all checked before the first write
-            _check_limits(device_coordinator, config)
-        _LOGGER.info("Setting %d manual schedules for %s", len(configs), device_coordinator.name)
-        await _async_write_slots(device_coordinator, configs, "set schedules for")
-
-    async def _async_clear_manual_schedules(call: ServiceCall) -> None:
-        """Clear all manual schedules by disabling all slots."""
-        device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
-        _LOGGER.info("Clearing all manual schedules for %s", device_coordinator.name)
-        configs = [
-            _manual_config(slot, "00:00", "00:00", 0, 0, 0)
-            for slot in range(schedule_slot_count(device_coordinator.device_model))
-        ]
-        await _async_write_slots(device_coordinator, configs, "clear schedules for")
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SET_MANUAL_SCHEDULE,
-        _async_set_manual_schedule,
-        schema=SERVICE_SET_MANUAL_SCHEDULE_SCHEMA,
-    )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SET_MANUAL_SCHEDULES,
-        _async_set_manual_schedules,
-        schema=SERVICE_SET_MANUAL_SCHEDULES_SCHEMA,
-    )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_CLEAR_MANUAL_SCHEDULES,
-        _async_clear_manual_schedules,
-        schema=SERVICE_CLEAR_MANUAL_SCHEDULES_SCHEMA,
-    )
-
-    async def _async_set_passive_mode(call: ServiceCall) -> None:
-        """Set passive mode with specified power and duration."""
-        device_coordinator = _resolve_device_coordinator(hass, call.data["device_id"])
-        config = {
-            "mode": MODE_PASSIVE,
-            "passive_cfg": {"power": call.data["power"], "cd_time": call.data["duration"]},
-        }
-        _check_limits(device_coordinator, config)
-        await device_coordinator.async_set_mode(config)
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_SET_PASSIVE_MODE,
-        _async_set_passive_mode,
-        schema=SERVICE_SET_PASSIVE_MODE_SCHEMA,
-    )
-
-    for service in SERVICES:
-        _LOGGER.info("Registered service %s.%s", DOMAIN, service)
+    _LOGGER.info("Setting %d manual schedules for %s", len(configs), device_coordinator.name)
+    await _async_write_slots(device_coordinator, configs, "set schedules for")
 
 
-async def async_unload_services(hass: HomeAssistant) -> None:
-    """Unregister integration level services."""
-    for service in SERVICES:
-        if hass.services.has_service(DOMAIN, service):
-            hass.services.async_remove(DOMAIN, service)
-            _LOGGER.debug("Unregistered service %s.%s", DOMAIN, service)
+async def _async_clear_manual_schedules(call: ServiceCall) -> None:
+    """Clear all manual schedules by disabling all slots."""
+    device_coordinator = _resolve_device_coordinator(call.hass, call.data["device_id"])
+    _LOGGER.info("Clearing all manual schedules for %s", device_coordinator.name)
+    configs = [
+        _manual_config(slot, "00:00", "00:00", 0, 0, 0)
+        for slot in range(schedule_slot_count(device_coordinator.device_model))
+    ]
+    await _async_write_slots(device_coordinator, configs, "clear schedules for")
+
+
+async def _async_set_passive_mode(call: ServiceCall) -> None:
+    """Set passive mode with specified power and duration."""
+    device_coordinator = _resolve_device_coordinator(call.hass, call.data["device_id"])
+    config = {
+        "mode": MODE_PASSIVE,
+        "passive_cfg": {"power": call.data["power"], "cd_time": call.data["duration"]},
+    }
+    _check_limits(device_coordinator, config)
+    await device_coordinator.async_set_mode(config)
 
 
 async def _async_refresh_entry(entry: MarstekConfigEntry) -> None:
@@ -348,3 +294,16 @@ async def _async_refresh_entry(entry: MarstekConfigEntry) -> None:
     """
     _LOGGER.debug("Requesting sync for entry %s", entry.entry_id)
     await entry.runtime_data.coordinator.async_sync()
+
+
+@callback
+def async_setup_services(hass: HomeAssistant) -> None:
+    """Register the services, once for all: they outlive a reload of the entries."""
+    for name, handler, schema in (
+        (SERVICE_REQUEST_SYNC, _async_request_sync, SERVICE_REQUEST_SYNC_SCHEMA),
+        (SERVICE_SET_MANUAL_SCHEDULE, _async_set_manual_schedule, SERVICE_SET_MANUAL_SCHEDULE_SCHEMA),
+        (SERVICE_SET_MANUAL_SCHEDULES, _async_set_manual_schedules, SERVICE_SET_MANUAL_SCHEDULES_SCHEMA),
+        (SERVICE_CLEAR_MANUAL_SCHEDULES, _async_clear_manual_schedules, SERVICE_CLEAR_MANUAL_SCHEDULES_SCHEMA),
+        (SERVICE_SET_PASSIVE_MODE, _async_set_passive_mode, SERVICE_SET_PASSIVE_MODE_SCHEMA),
+    ):
+        hass.services.async_register(DOMAIN, name, handler, schema=schema)

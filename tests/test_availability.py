@@ -285,3 +285,14 @@ async def test_answer_to_a_mode_command_makes_the_battery_reachable(full_hass, c
     assert _state(hass, *reachable).state == "off"
     battery._on_late_set_mode({"mode": "Auto"}, True)  # a late answer is an answer too
     assert _state(hass, *reachable).state == "on"
+
+
+async def test_counters_unavailable_until_the_first_answer(full_hass, clock):
+    """No value kept from before: not even the counters."""
+    FakeClient.silent_at_start = {"192.0.2.1"}
+    await setup_entry(full_hass, ONE)
+    for key in ("bc2a33000001_total_grid_import", "bc2a33000001_system_total_grid_import"):
+        assert _state(full_hass, "sensor", key).state == "unavailable"
+    _silent(FakeClient.instances[0], False)
+    await clock.advance(120)
+    assert _state(full_hass, "sensor", "bc2a33000001_total_grid_import").state == "2.0"

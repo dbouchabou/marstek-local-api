@@ -1,11 +1,14 @@
 """The Marstek Local API integration."""
 from __future__ import annotations
 
+from collections.abc import Iterable
 import logging
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import config_validation as cv, issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceEntry
+from homeassistant.helpers.typing import ConfigType
 
 from .const import (
     DEFAULT_MAX_FAILURES,
@@ -19,13 +22,22 @@ from .coordinator import (
     MarstekSystemCoordinator,
     counters_store,
     entry_identifiers,
+    identity_issue_id,
     loaded_entries,
 )
-from .services import async_setup_services, async_unload_services
+from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the services, whatever the state of the entries."""
+    async_setup_services(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> bool:
@@ -48,10 +60,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> b
 
         entry.runtime_data = MarstekRuntimeData(coordinator=coordinator)
         # Registry of loaded entries, so that services find their batteries.
-        entries = hass.data.setdefault(DOMAIN, {})
-        entries[entry.entry_id] = entry
-        if len(entries) == 1:
-            await async_setup_services(hass)
+        hass.data.setdefault(DOMAIN, {})[entry.entry_id] = entry
 
         # Forward platforms BEFORE registering the update listener, so an
         # options change cannot race a half-set-up entry.
@@ -90,13 +99,25 @@ async def async_unload_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> 
     fails, so we don't leak UDP sockets or background tasks.
     """
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    await _async_teardown(hass, entry, entry.runtime_data.coordinator)
+    coordinator = entry.runtime_data.coordinator
+    await _async_teardown(hass, entry, coordinator)
+    # Batteries just removed by the options.
+    _delete_identity_issues(
+        hass, {battery.key for battery in coordinator.batteries} - entry_identifiers(entry.data)
+    )
     return unload_ok
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: MarstekConfigEntry) -> None:
-    """Delete the saved energy counters of a removed entry."""
+    """Delete the saved energy counters and the repair issues of a removed entry."""
     await counters_store(hass, entry.entry_id).async_remove()
+    _delete_identity_issues(hass, entry_identifiers(entry.data))
+
+
+def _delete_identity_issues(hass: HomeAssistant, keys: Iterable[str | None]) -> None:
+    """Forget the identity issues of batteries that are no longer configured."""
+    for key in keys:
+        ir.async_delete_issue(hass, DOMAIN, identity_issue_id(key))
 
 
 async def async_remove_config_entry_device(
@@ -112,9 +133,6 @@ async def async_remove_config_entry_device(
 async def _async_teardown(
     hass: HomeAssistant, entry: MarstekConfigEntry, coordinator: MarstekSystemCoordinator
 ) -> None:
-    """Close the batteries' sockets, forget the entry, drop unused services."""
-    entries = loaded_entries(hass)
-    entries.pop(entry.entry_id, None)
+    """Close the batteries' sockets, forget the entry."""
+    loaded_entries(hass).pop(entry.entry_id, None)
     await coordinator.async_close()
-    if not entries:
-        await async_unload_services(hass)

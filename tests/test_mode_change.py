@@ -105,9 +105,8 @@ async def services(hass, monkeypatch):
     await run(device)
     hass.data.setdefault(DOMAIN, {})
     monkeypatch.setattr(svc, "_resolve_device_coordinator", lambda _hass, _id: device)
-    await svc.async_setup_services(hass)
-    yield api, device
-    await svc.async_unload_services(hass)
+    svc.async_setup_services(hass)
+    return api, device
 
 
 async def _call(hass, service, data):

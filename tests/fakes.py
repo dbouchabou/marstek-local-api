@@ -206,9 +206,11 @@ class FakeClient(FakeApi):
     gates_at_start: dict[str, str] = {}  # host -> read that never answers
     silent_at_start: set[str] = set()  # hosts that answer nothing
     no_socket: set[str] = set()  # hosts whose socket does not open
+    discovered: list[str] = []  # hosts answering a broadcast
 
     def __init__(self, hass, host=None, remote_port=30000, **_kwargs):
-        super().__init__(device=dict(FakeClient.answers[host]))
+        # No host: discovery client.
+        super().__init__(device=dict(FakeClient.answers[host]) if host else None)
         self.host = host
         self.disconnected = False
         if host in FakeClient.gates_at_start:
@@ -223,6 +225,15 @@ class FakeClient(FakeApi):
 
     async def disconnect(self):
         self.disconnected = True
+
+    async def discover_devices(self):
+        """Batteries of ``discovered`` (hosts), as the real client returns them."""
+        found = [(host, FakeClient.answers[host]) for host in FakeClient.discovered]
+        return [
+            {"name": a["device"], "ip": host, "mac": a["ble_mac"], "firmware": a["ver"],
+             "ble_mac": a["ble_mac"], "wifi_mac": a["wifi_mac"], "wifi_name": "home"}
+            for host, a in found
+        ]
 
 
 class FakeClock:
