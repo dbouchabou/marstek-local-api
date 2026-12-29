@@ -182,6 +182,7 @@ async def test_update_entity_recomputes_system(full_hass):
 async def test_no_overlapping_polls_of_one_battery(full_hass, clock):
     hass = full_hass
     await setup_entry(hass, THREE)
+    await clock.advance(360)  # first Bat.GetStatus of every battery
     api = FakeClient.instances[0]
     api.calls.clear()
     gate = api.gates["es"] = asyncio.Event()

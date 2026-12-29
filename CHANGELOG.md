@@ -4,6 +4,18 @@ Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Ma
 version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [1.3.2 — redémarrage sans relire `Bat.GetStatus`]
+
+### Corrigé
+- Un redémarrage de Home Assistant ou un rechargement envoyait `Bat.GetStatus` à toutes les batteries en
+  même temps, au risque d'en bloquer plusieurs. Les dernières valeurs (température, autorisations,
+  capacité nominale) sont désormais gardées avec leur date dans le fichier des compteurs : rien n'est relu
+  avant une heure.
+- Sans valeurs gardées (premier démarrage de cette version, ou arrêt trop long), la lecture se fait hors
+  du premier relevé, à 1, 3 puis 5 minutes pour trois batteries relevées toutes les 120 s.
+- Lectures horaires décalées d'une batterie à l'autre d'un intervalle de relevé, sans qu'aucune n'en
+  attende une autre. `request_data_sync` lit toujours tout de suite.
+
 ## [1.3.1 — `Bat.GetStatus` une fois par heure]
 
 ### Pourquoi

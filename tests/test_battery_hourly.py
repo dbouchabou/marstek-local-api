@@ -14,12 +14,12 @@ async def _polls(clock, count):
 
 
 async def _ready(hass, clock, ongrid, mode="Passive"):
-    """Battery polled for 20 min, Bat.GetStatus read once, in the first burst."""
+    """Battery polled for 20 min, Bat.GetStatus read just before the restart."""
     api = FakeApi()
     api.values["mode"] = {"mode": mode}
     c = await _start(hass, clock, api)
     await _polls(clock, 10)
-    assert api.calls.count("bat") == 1
+    assert "bat" not in api.calls
     api.values["es"]["ongrid_power"] = ongrid
     api.calls.clear()
     return api, c

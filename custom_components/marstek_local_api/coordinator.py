@@ -301,7 +301,7 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self.system_counters.load_state(stored.get("system"))
 
         connected = False
-        for battery in self.batteries:
+        for index, battery in enumerate(self.batteries):
             # Each battery gets its own ephemeral UDP socket (see api.py).
             api = MarstekUDPClient(
                 self.hass,
@@ -325,6 +325,10 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 config_entry=self.config_entry,
             )
             coordinator.sanitizer.load_state((stored.get("devices") or {}).get(battery.key))
+            coordinator.restore_battery_status(
+                (stored.get("battery_status") or {}).get(battery.key),
+                shift=index * self.scan_interval,
+            )
             # The system recomputes its aggregates on each battery publication.
             coordinator.set_publisher(self.async_publish)
             self.device_coordinators[battery.key] = coordinator
@@ -510,6 +514,10 @@ class MarstekSystemCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
                 mac: coordinator.sanitizer.export_state()
                 for mac, coordinator in self.device_coordinators.items()
             },
+            "battery_status": {
+                mac: coordinator.export_battery_status()
+                for mac, coordinator in self.device_coordinators.items()
+            },
         }
 
 
@@ -586,6 +594,9 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._checked_contradiction: str | None = None
         self._last_contradiction: str | None = None  # at the last ES.GetStatus
         self._battery_wanted = False  # order not followed: are the flags off?
+        # Added to the period of "battery": the batteries of an entry are not
+        # all silenced at the same time by Bat.GetStatus.
+        self._battery_shift = 0.0
         self._clock_started_at: float | None = None
         self._tasks: set[asyncio.Task] = set()
         self._read_back: asyncio.Task | None = None  # last mode read-back
@@ -677,13 +688,25 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         ):
             return True
         last = self.category_last_read.get(category)
+        period = self._category_period(category)
+        if category == "battery":
+            if ((self.data or {}).get("es") or {}).get("bat_soc") is None:
+                period = self.scan_interval
+            elif last is None:
+                return not self._battery_read_waits()
+            else:
+                period += self._battery_shift
         if last is None:
             return True
-        period = self._category_period(category)
-        if category == "battery" and ((self.data or {}).get("es") or {}).get("bat_soc") is None:
-            period = self.scan_interval
         age = time.time() - last
         return age < 0 or age >= period - self.scan_interval / 2
+
+    def _battery_read_waits(self) -> bool:
+        """First "battery" read after a start: out of the burst, one battery at a time."""
+        if self._clock_started_at is None:
+            return False
+        wait = self._battery_shift + self.scan_interval / 4
+        return 0 <= time.time() - self._clock_started_at < wait
 
     def _category_enabled(self, category: str) -> bool:
         """False for a category turned off, not supported or read by no entity."""
@@ -945,6 +968,30 @@ class MarstekDataUpdateCoordinator(_KeepPollSchedule, DataUpdateCoordinator):
         self._store_category("device", device_info)
         self._check_identity(device_info)
         self._update_device_version(device_info)
+
+    # ---- battery status kept across restarts ------------------------------
+
+    def export_battery_status(self) -> dict[str, Any] | None:
+        """Last Bat.GetStatus values and the time they were read."""
+        read_at = self.category_last_read.get("battery")
+        if read_at is None:
+            return None
+        return {"read_at": read_at, "values": self.data["battery"]}
+
+    def restore_battery_status(self, saved: dict[str, Any] | None, *, shift: float) -> None:
+        """Restore values saved by export_battery_status, with their age.
+
+        A restart then costs no Bat.GetStatus, which silences some batteries.
+        ``shift``: seconds between this battery's reads and the first one's.
+        """
+        self._battery_shift = shift
+        read_at, values = (saved or {}).get("read_at"), (saved or {}).get("values")
+        if not isinstance(read_at, (int, float)) or not isinstance(values, dict):
+            return
+        if not 0 <= time.time() - read_at < self._horizon(self._category_period("battery")):
+            return  # too old, or read in the future (system clock set back)
+        self._store_category("battery", self.sanitizer.sanitize("battery", values, read_at))
+        self.category_last_updated["battery"] = self.category_last_read["battery"] = read_at
 
     # ---- payload processing ----------------------------------------------
 
