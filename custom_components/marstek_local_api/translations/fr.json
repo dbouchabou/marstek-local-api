@@ -50,7 +50,7 @@
       },
       "scan_interval": {
         "title": "Intervalle de mise à jour",
-        "description": "Fréquence (en secondes) à laquelle Home Assistant interroge chaque batterie pour les données prioritaires (ES.GetStatus : puissances, état de charge, énergie). Les autres données (batterie, compteur d'énergie, mode : tous les 5 relevés, au plus toutes les 10 minutes ; appareil, Wi-Fi, Bluetooth : tous les 30 relevés, au plus toutes les heures) sont lues une requête à la fois, à mi-chemin entre deux relevés. Des valeurs plus basses donnent des données plus fraîches mais augmentent la pression UDP sur le firmware. Plage : 15-900 secondes.",
+        "description": "Fréquence (en secondes) à laquelle Home Assistant interroge chaque batterie pour les données prioritaires (ES.GetStatus : puissances, état de charge, énergie). Les autres données (compteur d'énergie, mode : tous les 5 relevés, au plus toutes les 10 minutes ; température et autorisations de la batterie, appareil, Wi-Fi, Bluetooth : tous les 30 relevés, au plus toutes les heures) sont lues une requête à la fois, à mi-chemin entre deux relevés. Des valeurs plus basses donnent des données plus fraîches mais augmentent la pression UDP sur le firmware. Plage : 15-900 secondes.",
         "data": {
           "scan_interval": "Intervalle de mise à jour (secondes)"
         }
@@ -71,7 +71,7 @@
       },
       "poll_settings": {
         "title": "Bascules de polling",
-        "description": "Désactivez le polling de certains appels API quand la pression sur le firmware l'emporte sur la valeur des données.\n\n• ES.GetMode (poll_mode) : si vous observez des resets corrélés au polling du mode — notamment sur le firmware Venus V148 — désactivez. Le capteur operating_mode cesse de se rafraîchir.\n\n• EM.GetStatus (poll_em) : si vous alimentez la batterie en données CT via un Shelly Pro 3EM externe (réel ou virtuel via l'add-on marstek_virtual_shelly), interroger la batterie pour ses propres données EM est redondant et ajoute de la pression UDP pour rien. Désactivez ; les capteurs ct_phase_*_power et ct_total_power cessent de se rafraîchir.\n\nCes deux lectures ont lieu tous les 5 relevés ; le mode est aussi lu quand la puissance mesurée contredit la dernière commande Passif. Les autres lectures (ES.GetStatus à chaque relevé, Bat.GetStatus tous les 5 relevés) ne sont pas configurables.",
+        "description": "Désactivez le polling de certains appels API quand la pression sur le firmware l'emporte sur la valeur des données.\n\n• ES.GetMode (poll_mode) : si vous observez des resets corrélés au polling du mode — notamment sur le firmware Venus V148 — désactivez. Le capteur operating_mode cesse de se rafraîchir.\n\n• EM.GetStatus (poll_em) : si vous alimentez la batterie en données CT via un Shelly Pro 3EM externe (réel ou virtuel via l'add-on marstek_virtual_shelly), interroger la batterie pour ses propres données EM est redondant et ajoute de la pression UDP pour rien. Désactivez ; les capteurs ct_phase_*_power et ct_total_power cessent de se rafraîchir.\n\nCes deux lectures ont lieu tous les 5 relevés ; le mode est aussi lu quand la puissance mesurée contredit la dernière commande Passif. Les autres lectures (ES.GetStatus à chaque relevé, Bat.GetStatus tous les 30 relevés) ne sont pas configurables.",
         "data": {
           "poll_mode": "Interroger le mode de fonctionnement (ES.GetMode)",
           "poll_em": "Interroger le compteur d'énergie (EM.GetStatus)"

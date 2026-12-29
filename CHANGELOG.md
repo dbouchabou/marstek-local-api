@@ -29,6 +29,23 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Tests du parcours de configuration et des options ; CI GitHub (pyflakes, pytest) sur Home Assistant
   2026.2.3 et 2026.12.2.
 
+## [1.3.1 — `Bat.GetStatus` une fois par heure]
+
+### Pourquoi
+Chez Olivier, le 28/12, `Bat.GetStatus` envoyée seule est suivie d'un silence d'environ 40 s 14 fois sur 53
+sur la Bureau et 8 fois sur 53 sur la Salon, contre moins de 1 % pour toutes les autres requêtes.
+
+### Modifié
+- `Bat.GetStatus` au palier lent : tous les 30 relevés, au plus une fois par heure (avant : 10 min).
+  Température et autorisations de charge et de décharge ont donc jusqu'à une heure de retard.
+- « Remaining capacity » et son total : état de charge × capacité nominale, à chaque relevé. Écart mesuré
+  sur trois jours : 20 à 23 Wh en moyenne, 81 Wh au plus.
+
+### Ajouté
+- Ordre de charge ou de décharge accepté mais sans puissance, la batterie étant toujours en Passif :
+  `Bat.GetStatus` est lue à la mi-intervalle suivante, pour savoir si la charge ou la décharge est
+  interdite. Une fois par arrêt, et au plus toutes les 10 min.
+
 ## [Lot 3 — charge réduite et anomalies restantes]
 
 Spécification : `docs/lot3-charge-reduite.md`.

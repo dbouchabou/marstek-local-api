@@ -134,12 +134,12 @@ def derive_battery_power(es: dict[str, Any]) -> float | None:
     return -(ongrid + offgrid) + 0.0  # no -0.0 at rest
 
 
-def available_capacity_wh(soc: Any, rated_capacity: Any) -> float | None:
-    """Energy a battery can still store (Wh): the empty share of its rated capacity."""
-    if soc is None or rated_capacity is None:
+def capacity_share_wh(percent: Any, rated_capacity: Any) -> float | None:
+    """Share (%) of the rated capacity of a battery (Wh)."""
+    if percent is None or rated_capacity is None:
         return None
     try:
-        return (100 - float(soc)) * float(rated_capacity) / 100
+        return float(percent) * float(rated_capacity) / 100
     except (TypeError, ValueError):
         return None
 
