@@ -43,6 +43,7 @@
           "max_failures": "Régler le seuil de défaillance (disjoncteur)",
           "poll_settings": "Choisir les appels API interrogés",
           "edit_device_ip": "Modifier l'IP / le port d'une batterie",
+          "replace_device": "Remplacer une batterie",
           "rename_device": "Renommer une batterie",
           "remove_device": "Supprimer une batterie",
           "add_device": "Ajouter une batterie"
@@ -92,6 +93,21 @@
           "port": "Port UDP"
         }
       },
+      "replace_device": {
+        "title": "Remplacer une batterie",
+        "description": "Choisissez la batterie qui a été remplacée par une autre (échange sous garantie, appareil neuf). L'écran suivant demande l'adresse de la nouvelle batterie.",
+        "data": {
+          "device": "Batterie remplacée"
+        }
+      },
+      "replace_device_form": {
+        "title": "Remplacer une batterie",
+        "description": "Batterie remplacée : {device_name}\n\nSaisissez l'adresse IP et le port UDP de la nouvelle batterie. Gardez l'adresse affichée si la nouvelle batterie y répond déjà.\n\nLa nouvelle batterie prend la place de l'ancienne : ses entités, son historique, son nom, sa pièce, vos automatisations et vos tableaux de bord sont conservés, et les totaux « Marstek System » continuent. Les compteurs d'énergie propres à la batterie deviennent ceux de la nouvelle. L'intégration redémarre une fois, pendant quelques secondes.",
+        "data": {
+          "host": "Adresse IP",
+          "port": "Port UDP"
+        }
+      },
       "rename_device": {
         "title": "Renommer une batterie",
         "description": "Choisissez une batterie et saisissez son nouveau nom d'affichage. Le device et les entités Home Assistant sont mis à jour automatiquement.",
@@ -125,9 +141,13 @@
     },
     "error": {
       "cannot_connect": "Impossible de se connecter à la batterie à cette adresse IP. Vérifiez l'adresse, le port et que l'appareil est joignable sur le réseau local.",
-      "host_already_configured": "Une autre batterie de cette entrée utilise déjà cette adresse IP.",
+      "host_already_configured": "Une autre batterie configurée utilise déjà cette adresse IP.",
       "device_already_configured": "Cette batterie est déjà configurée, dans cette entrée ou dans une autre.",
-      "mac_mismatch": "L'appareil à cette IP a répondu avec un MAC différent de celui attendu. Pour pointer cette entrée vers une autre batterie, utilisez « Supprimer une batterie » puis « Ajouter une batterie ».",
+      "mac_mismatch": "L'appareil à cette IP a répondu avec un MAC différent de celui attendu. Si la batterie a été remplacée par une nouvelle, utilisez « Remplacer une batterie ».",
+      "no_mac": "La batterie à cette adresse n'a pas donné son adresse MAC : impossible de l'identifier. Rien n'a été modifié.",
+      "same_battery": "C'est la batterie déjà configurée ici, pas une nouvelle. Rien n'a été modifié. Si seule son adresse a changé, utilisez « Modifier l'IP / le port d'une batterie ».",
+      "already_registered": "Home Assistant a encore un appareil ou des entités de cette nouvelle batterie, issus d'une ancienne configuration. Rien n'a été modifié. Supprimez cet appareil dans la page de l'intégration, puis réessayez (détails dans les journaux).",
+      "unload_failed": "L'intégration n'a pas pu être arrêtée : la batterie n'a pas été remplacée. Redémarrez Home Assistant, puis réessayez.",
       "invalid_name": "Le nom ne peut pas être vide.",
       "cannot_remove_last_device": "Vous ne pouvez pas retirer le dernier appareil. Supprimez l'entrée d'intégration à la place.",
       "unknown": "Une erreur inattendue est survenue. Consultez les journaux Home Assistant pour plus de détails."
@@ -136,7 +156,7 @@
   "issues": {
     "identity_mismatch": {
       "title": "Une batterie Marstek répond avec une autre identité",
-      "description": "La batterie jointe à l'adresse {host} répond avec la MAC {answered}, alors que l'intégration la connaît sous {configured}. Soit la batterie a été remplacée, soit le routeur a donné cette adresse IP à une autre batterie (ses données seraient alors attribuées à la mauvaise batterie). Réservez des adresses IP fixes pour les batteries dans le routeur. Si la batterie a été remplacée volontairement, vous pouvez ignorer cet avertissement."
+      "description": "La batterie jointe à l'adresse {host} répond avec la MAC {answered}, alors que l'intégration la connaît sous {configured}. Soit la batterie a été remplacée, soit le routeur a donné cette adresse IP à une autre batterie (ses données seraient alors attribuées à la mauvaise batterie). Réservez des adresses IP fixes pour les batteries dans le routeur. Si la batterie a été remplacée, ouvrez les options de l'intégration et choisissez « Remplacer une batterie » : ses entités, son historique et ses automatisations sont conservés."
     }
   }
 }

@@ -30,6 +30,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
 )
+from .replacement import ReplacementError, async_replace_battery
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -68,10 +69,19 @@ def _entry_devices(data: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [dict(device) for device in data.get(CONF_DEVICES, [data])]
 
 
+def _entry_data(entry: ConfigEntry, devices: list[dict[str, Any]]) -> dict[str, Any]:
+    """Data of an entry holding these batteries, in the form it already has."""
+    return {**entry.data, CONF_DEVICES: devices} if CONF_DEVICES in entry.data else devices[0]
+
+
 def _save_devices(hass: HomeAssistant, entry: ConfigEntry, devices: list[dict[str, Any]]) -> None:
-    """Store the batteries in the form the entry already has; its listener reloads it."""
-    data = {**entry.data, CONF_DEVICES: devices} if CONF_DEVICES in entry.data else devices[0]
-    hass.config_entries.async_update_entry(entry, data=data)
+    """Store the batteries of an entry; its listener reloads it."""
+    hass.config_entries.async_update_entry(entry, data=_entry_data(entry, devices))
+
+
+def _entry_unique_id(devices: list[dict[str, Any]]) -> str | None:
+    """unique_id of an entry holding these batteries."""
+    return "_".join(sorted({d["ble_mac"] for d in devices if d.get("ble_mac")})) or None
 
 
 def _macs(device: Mapping[str, Any]) -> set[str]:
@@ -219,9 +229,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         batteries = _entry_devices(data)
         if any(_find_battery(self.hass, battery) for battery in batteries):
             raise AbortFlow("already_configured")
-        unique_id = "_".join(sorted({b["ble_mac"] for b in batteries if b["ble_mac"]}))
         # A pending DHCP card of the same battery must not block the user.
-        await self.async_set_unique_id(unique_id or None, raise_on_progress=False)
+        await self.async_set_unique_id(_entry_unique_id(batteries), raise_on_progress=False)
         self._abort_if_unique_id_configured()
         return self.async_create_entry(title=title, data=data)
 
@@ -322,7 +331,7 @@ class OptionsFlow(config_entries.OptionsFlow):
     def __init__(self) -> None:
         """Initialise the options flow."""
         self._discovered: dict[str, dict[str, Any]] = {}
-        self._edited = 0  # index of the battery whose address is edited
+        self._edited = 0  # index of the battery edited or replaced
 
     @property
     def _devices(self) -> list[dict[str, Any]]:
@@ -340,6 +349,31 @@ class OptionsFlow(config_entries.OptionsFlow):
                 }
             )
         }
+
+    def _choose_battery(
+        self, step_id: str, user_input: dict[str, Any] | None
+    ) -> ConfigFlowResult | None:
+        """First step of an action on one battery, None once it is chosen.
+
+        Skipped when the entry has only one battery. A separate step, because
+        a form does not refresh its defaults when another battery is selected.
+        """
+        if user_input is None and CONF_DEVICES in self.config_entry.data:
+            return self.async_show_form(
+                step_id=step_id, data_schema=vol.Schema(self._device_field())
+            )
+        self._edited = user_input["device"] if user_input else 0
+        return None
+
+    def _show_address_form(self, step_id: str, errors: dict[str, str]) -> ConfigFlowResult:
+        """Second step: address, the current one of the chosen battery by default."""
+        device = self._devices[self._edited]
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=_address_schema(device[CONF_HOST], device.get(CONF_PORT, DEFAULT_PORT)),
+            errors=errors,
+            description_placeholders={"device_name": _device_label(device)},
+        )
 
     def _finish(self, **options: Any) -> ConfigFlowResult:
         """Close the flow: these options change, the others are kept."""
@@ -363,7 +397,10 @@ class OptionsFlow(config_entries.OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Menu of the available actions (one step each)."""
-        actions = ["scan_interval", "request_delay", "max_failures", "poll_settings", "edit_device_ip"]
+        actions = [
+            "scan_interval", "request_delay", "max_failures", "poll_settings",
+            "edit_device_ip", "replace_device",
+        ]
         if CONF_DEVICES in self.config_entry.data:
             actions += ["rename_device", "remove_device", "add_device"]
         return self.async_show_menu(step_id="init", menu_options=actions)
@@ -492,17 +529,10 @@ class OptionsFlow(config_entries.OptionsFlow):
     async def async_step_edit_device_ip(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Edit IP, step 1: which battery (skipped when the entry has only one).
-
-        A separate step, because a form does not refresh its defaults when
-        another battery is selected.
-        """
-        if user_input is None and CONF_DEVICES in self.config_entry.data:
-            return self.async_show_form(
-                step_id="edit_device_ip", data_schema=vol.Schema(self._device_field())
-            )
-        self._edited = user_input["device"] if user_input else 0
-        return await self.async_step_edit_device_ip_form()
+        """Edit IP, step 1: which battery."""
+        return self._choose_battery(
+            "edit_device_ip", user_input
+        ) or await self.async_step_edit_device_ip_form()
 
     async def async_step_edit_device_ip_form(
         self, user_input: dict[str, Any] | None = None
@@ -529,19 +559,59 @@ class OptionsFlow(config_entries.OptionsFlow):
                 elif not recognised and expected and received:
                     _LOGGER.warning(
                         "Edit IP refused for %s: responded with MAC %s, expected %s. "
-                        "Use Remove + Add for a different device.",
+                        "Use \"Replace a battery\" for a new battery.",
                         answered[CONF_HOST], device_key(answered), device_key(target),
                     )
                     errors["base"] = "mac_mismatch"
                 else:
                     return self._finish_devices(_move_battery(devices, self._edited, answered))
 
-        return self.async_show_form(
-            step_id="edit_device_ip_form",
-            data_schema=_address_schema(host, port),
-            errors=errors,
-            description_placeholders={"device_name": _device_label(target)},
-        )
+        return self._show_address_form("edit_device_ip_form", errors)
+
+    async def async_step_replace_device(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Replace a battery, step 1: which one."""
+        return self._choose_battery(
+            "replace_device", user_input
+        ) or await self.async_step_replace_device_form()
+
+    async def async_step_replace_device_form(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Replace a battery, step 2: address where the new one answers."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            battery = await _async_read_battery(self.hass, user_input, errors)
+            if battery is not None and await self._async_replace(battery, errors):
+                return self._finish()
+        return self._show_address_form("replace_device_form", errors)
+
+    async def _async_replace(self, battery: dict[str, Any], errors: dict[str, str]) -> bool:
+        """Put a new battery in place of the chosen one, or fill the error of the form."""
+        entry, devices = self.config_entry, self._devices
+        former = devices[self._edited]
+        known = _find_battery(self.hass, battery)
+        if device_key(battery) is None:
+            errors["base"] = "no_mac"
+        elif _macs(battery) & _macs(former):
+            errors["base"] = "same_battery"
+        elif known not in (None, (entry, self._edited)):
+            other = _entry_devices(known[0].data)[known[1]]
+            if _macs(battery) & _macs(other):
+                errors["base"] = "device_already_configured"
+            else:
+                errors[CONF_HOST] = "host_already_configured"
+        else:
+            devices[self._edited] = {**former, **battery}  # keeps the name
+            try:
+                await async_replace_battery(
+                    self.hass, entry, _entry_data(entry, devices), _entry_unique_id(devices)
+                )
+            except ReplacementError as err:
+                _LOGGER.warning("Battery %s not replaced: %s", device_key(former), err)
+                errors["base"] = err.key
+        return not errors
 
     async def async_step_rename_device(
         self, user_input: dict[str, Any] | None = None
