@@ -28,6 +28,12 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Sans nom choisi, le nom par défaut suit les 4 derniers caractères de la nouvelle MAC ; les `entity_id`
   ne changent pas.
 
+## [Découpage des fonctions longues]
+
+- Sans changement de comportement : `_send_command_locked` (envoi d'une commande), `_read_categories`,
+  `_update_device_version` et `async_setup_services` sont découpées. Plus aucune fonction au-dessus de
+  10 branches, ce que les tests automatiques vérifient désormais.
+
 ## [Lot 4 — configuration, services et CI]
 
 ### Corrigé
