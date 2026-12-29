@@ -28,6 +28,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass, field
 from typing import Any
 
 import psutil
@@ -132,6 +133,36 @@ def _error_of(message: dict) -> dict[str, Any] | None:
 def _is_answer(message: dict) -> bool:
     """True for a usable answer: an error, or a result of the expected type."""
     return _error_of(message) is not None or isinstance(message.get("result"), dict)
+
+
+@dataclass(eq=False)
+class _Exchange:
+    """One command: its frame, sent as often as needed, and its answer."""
+
+    method: str
+    msg_id: int
+    payload: str
+    answered: asyncio.Event = field(default_factory=asyncio.Event)
+    answer: dict[str, Any] = field(default_factory=dict)
+    first_sent: float | None = None
+    frames: int = 0
+    window_frames: int = 0
+
+    @property
+    def resends(self) -> int:
+        """Frames sent again in the current window."""
+        return max(0, self.window_frames - 1)
+
+    def receive(self, message: dict, _addr: Any) -> None:
+        """Handler of the received messages.
+
+        Other ids (late answers to earlier commands) and duplicates of this
+        one are ignored (_track_answer counts duplicates), and so are unusable
+        answers: the frame is sent again.
+        """
+        if message.get("id") == self.msg_id and not self.answered.is_set() and _is_answer(message):
+            self.answer = message
+            self.answered.set()
 
 
 def _sender_address(host: str | None) -> str | None:
@@ -600,91 +631,37 @@ class MarstekUDPClient:
         # IDs run from 1 to 65535: 0 is the discovery ID.
         self._msg_id_counter = self._msg_id_counter % (MAX_MSG_ID - 1) + 1
         msg_id = self._msg_id_counter
-        payload_str = json.dumps({"id": msg_id, "method": method, "params": params})
+        exchange = _Exchange(
+            method, msg_id, json.dumps({"id": msg_id, "method": method, "params": params})
+        )
         recent = self._remember_id(msg_id, method, params)
-
-        response_event = asyncio.Event()
-        response_data: dict[str, Any] = {}
         last_exception: Exception | None = None
 
         await asyncio.sleep(0)  # Let event loop drain pending datagrams
 
-        def handler(message, _addr):
-            # Other ids (late answers to earlier commands) and duplicates of
-            # this one are ignored (_track_answer counts duplicates), and so
-            # are unusable answers: the frame is sent again.
-            if (
-                message.get("id") != msg_id
-                or response_event.is_set()
-                or not _is_answer(message)
-            ):
-                return
-            response_data.update(message)
-            response_event.set()
-
-        self.register_handler(handler)
+        self.register_handler(exchange.receive)
         try:
-            first_sent: float | None = None
-            frames = 0
             for attempt in range(1, attempt_limit + 1):
-                if _now() >= give_up_at and not response_event.is_set():
+                if _now() >= give_up_at and not exchange.answered.is_set():
                     break
-                deadline = min(_now() + window, give_up_at)
-                window_frames = 0
+                label = f"window {attempt}/{attempt_limit}"
                 try:
-                    while True:
-                        if response_event.is_set():
-                            break  # answered during the pause between windows
-                        self._raise_if_closed()  # unloaded during the wait
-                        _LOGGER.debug(
-                            "Send (window %d/%d, frame %d) → %s:%s: %s",
-                            attempt, attempt_limit, frames + 1,
-                            self.host, self.remote_port, payload_str,
-                        )
-                        await self._send_to_host(payload_str)
-                        sent_at = self._note_frame()
-                        first_sent = first_sent if first_sent is not None else sent_at
-                        frames += 1
-                        window_frames += 1
-                        remaining = deadline - _now()
-                        if await _wait(response_event, min(resend_interval or RESEND_INTERVAL, remaining)):
-                            break
-                        if _now() >= deadline and not response_event.is_set():
-                            raise TimeoutError
-                    resends = max(0, window_frames - 1)
-                    if (error := _error_of(response_data)) is not None:
-                        error_code = error.get("code")
-                        error_msg = error.get("message")
-                        self._record_command_result(
-                            method, success=False, attempt=attempt,
-                            latency=None, timeout=False,
-                            error=error_msg, error_code=error_code, resends=resends,
-                        )
-                        raise MarstekResponseError(f"API error {error_code}: {error_msg}")
-
-                    latency = _now() - first_sent
-                    self._record_command_result(
-                        method, success=True, attempt=attempt,
-                        latency=latency, timeout=False, error=None,
-                        error_code=None, response=response_data, resends=resends,
+                    await self._send_window(
+                        exchange, min(_now() + window, give_up_at),
+                        resend_interval or RESEND_INTERVAL, label,
                     )
-                    _LOGGER.debug(
-                        "%s ok in %.2fs (window %d, %d frame(s))",
-                        method, latency, attempt, frames,
-                    )
-                    return response_data["result"]
-
+                    return self._result_of(exchange, attempt)
                 except TimeoutError:
                     self._record_command_result(
                         method, success=False, attempt=attempt,
                         latency=None, timeout=True, error="timeout",
-                        resends=window_frames - 1,
+                        resends=exchange.resends,
                     )
                     # Lost datagrams are frequent on Wi-Fi: only the final
                     # failure is logged above debug level.
                     _LOGGER.debug(
-                        "%s timed out after %ss (window %d/%d, %d frame(s), host=%s)",
-                        method, window, attempt, attempt_limit, frames, self.host,
+                        "%s timed out after %ss (%s, %d frame(s), host=%s)",
+                        method, window, label, exchange.frames, self.host,
                     )
                     last_exception = None
                 except MarstekAPIError:
@@ -693,12 +670,11 @@ class MarstekUDPClient:
                     self._record_command_result(
                         method, success=False, attempt=attempt,
                         latency=None, timeout=False, error=str(err),
-                        resends=max(0, window_frames - 1),
+                        resends=exchange.resends,
                     )
                     _LOGGER.error(
-                        "Error sending %s to %s in window %d/%d: %s",
-                        method, self.host, attempt, attempt_limit, err,
-                        exc_info=True,
+                        "Error sending %s to %s in %s: %s",
+                        method, self.host, label, err, exc_info=True,
                     )
                     last_exception = err
 
@@ -710,7 +686,7 @@ class MarstekUDPClient:
                     )
                     await _sleep(delay)
         finally:
-            self.unregister_handler(handler)
+            self.unregister_handler(exchange.receive)
             recent[2] = True  # later answers are late (or duplicates)
 
         if last_exception:
@@ -721,6 +697,56 @@ class MarstekUDPClient:
             method, self.host, attempt_limit,
         )
         return None
+
+    async def _send_window(
+        self, exchange: _Exchange, deadline: float, resend_interval: float, label: str
+    ) -> None:
+        """Send the frame, again every ``resend_interval``, until answered.
+
+        TimeoutError at the deadline.
+        """
+        exchange.window_frames = 0
+        while not exchange.answered.is_set():  # maybe since the previous window
+            self._raise_if_closed()  # unloaded during the wait
+            _LOGGER.debug(
+                "Send (%s, frame %d) → %s:%s: %s",
+                label, exchange.frames + 1, self.host, self.remote_port, exchange.payload,
+            )
+            await self._send_to_host(exchange.payload)
+            sent_at = self._note_frame()
+            if exchange.first_sent is None:
+                exchange.first_sent = sent_at
+            exchange.frames += 1
+            exchange.window_frames += 1
+            answered = await _wait(
+                exchange.answered, min(resend_interval, deadline - _now())
+            )
+            if not answered and _now() >= deadline and not exchange.answered.is_set():
+                raise TimeoutError
+
+    def _result_of(self, exchange: _Exchange, attempt: int) -> dict:
+        """Result of an answered exchange, MarstekResponseError if it is an error."""
+        if (error := _error_of(exchange.answer)) is not None:
+            error_code = error.get("code")
+            error_msg = error.get("message")
+            self._record_command_result(
+                exchange.method, success=False, attempt=attempt,
+                latency=None, timeout=False,
+                error=error_msg, error_code=error_code, resends=exchange.resends,
+            )
+            raise MarstekResponseError(f"API error {error_code}: {error_msg}")
+
+        latency = _now() - exchange.first_sent
+        self._record_command_result(
+            exchange.method, success=True, attempt=attempt,
+            latency=latency, timeout=False, error=None,
+            error_code=None, response=exchange.answer, resends=exchange.resends,
+        )
+        _LOGGER.debug(
+            "%s ok in %.2fs (window %d, %d frame(s))",
+            exchange.method, latency, attempt, exchange.frames,
+        )
+        return exchange.answer["result"]
 
     async def _send_to_host(self, message: str) -> None:
         """Send a unicast (or broadcast if host is None) datagram."""
