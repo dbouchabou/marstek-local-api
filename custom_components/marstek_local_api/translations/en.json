@@ -43,6 +43,7 @@
           "max_failures": "Adjust failure threshold (circuit breaker)",
           "poll_settings": "Adjust which API calls to poll",
           "edit_device_ip": "Edit device IP / port",
+          "replace_device": "Replace a battery",
           "rename_device": "Rename a device",
           "remove_device": "Remove a device",
           "add_device": "Add a device"
@@ -92,6 +93,21 @@
           "port": "UDP port"
         }
       },
+      "replace_device": {
+        "title": "Replace a battery",
+        "description": "Choose the battery that was replaced by another one (warranty exchange, new unit). The next screen asks for the address of the new battery.",
+        "data": {
+          "device": "Replaced battery"
+        }
+      },
+      "replace_device_form": {
+        "title": "Replace a battery",
+        "description": "Replaced battery: {device_name}\n\nEnter the IP address and UDP port of the new battery. Keep the address shown if the new battery already answers there.\n\nThe new battery takes the place of the old one: its entities, history, name, area, automations and dashboards are kept, and the \"Marstek System\" totals continue. The energy counters of the battery itself become those of the new one. The integration restarts once, for a few seconds.",
+        "data": {
+          "host": "IP address",
+          "port": "UDP port"
+        }
+      },
       "rename_device": {
         "title": "Rename a device",
         "description": "Choose a battery and enter its new display name. The Home Assistant device and entities are updated automatically.",
@@ -125,9 +141,13 @@
     },
     "error": {
       "cannot_connect": "Could not connect to the battery at this IP. Check the address, the port, and that the device is reachable on the local network.",
-      "host_already_configured": "Another battery in this entry already uses this IP address.",
+      "host_already_configured": "Another configured battery already uses this IP address.",
       "device_already_configured": "This battery is already configured, in this entry or in another one.",
-      "mac_mismatch": "The device at this IP responded with a different MAC than expected. To point this entry to a different battery, use \"Remove a device\" then \"Add a device\".",
+      "mac_mismatch": "The device at this IP responded with a different MAC than expected. If the battery was replaced by a new one, use \"Replace a battery\".",
+      "no_mac": "The battery at this address did not give its MAC address, so it cannot be identified. Nothing was changed.",
+      "same_battery": "This is the battery already configured here, not a new one. Nothing was changed. If only its address changed, use \"Edit device IP / port\".",
+      "already_registered": "Home Assistant still has a device or entities of this new battery, from a former configuration. Nothing was changed. Delete that device on the integration page, then try again (details in the logs).",
+      "unload_failed": "The integration could not be stopped, so the battery was not replaced. Restart Home Assistant, then try again.",
       "invalid_name": "The name cannot be empty.",
       "cannot_remove_last_device": "You cannot remove the last device. Delete the integration entry instead.",
       "unknown": "An unexpected error occurred. See the Home Assistant logs for details."
@@ -136,7 +156,7 @@
   "issues": {
     "identity_mismatch": {
       "title": "Marstek battery answers with another identity",
-      "description": "The battery reached at {host} answers with MAC {answered}, but the integration stores it as {configured}. Either the battery was replaced, or the router gave this IP address to another battery (data would then be attributed to the wrong battery). Reserve fixed IP addresses for the batteries in your router. If the battery was replaced on purpose, you can ignore this warning."
+      "description": "The battery reached at {host} answers with MAC {answered}, but the integration stores it as {configured}. Either the battery was replaced, or the router gave this IP address to another battery (data would then be attributed to the wrong battery). Reserve fixed IP addresses for the batteries in your router. If the battery was replaced, open the integration options and choose \"Replace a battery\": its entities, history and automations are kept."
     }
   }
 }

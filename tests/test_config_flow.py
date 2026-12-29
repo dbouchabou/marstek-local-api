@@ -142,7 +142,8 @@ async def test_each_option_saved_the_others_kept(full_hass):
 
 async def test_menu_offers_battery_actions_to_lists_only(full_hass):
     entry = await setup_entry(full_hass, SINGLE)
-    common = ["scan_interval", "request_delay", "max_failures", "poll_settings", "edit_device_ip"]
+    common = ["scan_interval", "request_delay", "max_failures", "poll_settings",
+              "edit_device_ip", "replace_device"]
     assert (await _options(full_hass, entry))["menu_options"] == common
     entry = await setup_entry(full_hass, {"devices": [DEVICES[1]]}, unique_id="list")
     result = await _options(full_hass, entry)
@@ -229,7 +230,7 @@ def test_texts_complete_in_every_language():
     assert set(en["options"]["step"]) == steps
     assert set(en["options"]["step"]["init"]["menu_options"]) == {
         "scan_interval", "request_delay", "max_failures", "poll_settings",
-        "edit_device_ip", "rename_device", "remove_device", "add_device",
+        "edit_device_ip", "replace_device", "rename_device", "remove_device", "add_device",
     }
     assert set(en["config"]["abort"]) == {
         "already_configured", "already_in_progress", "cannot_connect", "unknown",
