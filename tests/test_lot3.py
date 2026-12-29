@@ -21,6 +21,8 @@ async def _start(hass, clock, api, *, firmware=151, options=None, model="VenusE 
     ]}, options)
     c = make(hass, api, model=model, entry=entry, firmware=firmware)
     c.register_category_use("wifi")
+    # "battery" read just before the restart, as in everyday use.
+    c.restore_battery_status({"read_at": clock.time(), "values": dict(fakes.BAT)}, shift=0)
     c.async_start()
     await clock.advance(0)
     return c
@@ -40,7 +42,7 @@ async def _command(c, clock, power, cd_time=3600):
 async def test_24_hours_of_one_battery(hass, clock, firmware):
     api = FakeApi(device={"device": "VenusE 3.0", "ver": firmware, "ble_mac": "aa"})
     c = await _start(hass, clock, api, firmware=firmware)
-    assert api.calls == ["device", "es", "bat", "em", "mode", "wifi"]  # first poll: burst
+    assert api.calls == ["device", "es", "em", "mode", "wifi"]  # first poll: burst
     api.log.clear()
     for _ in range(DAY // 30):
         await clock.advance(30)

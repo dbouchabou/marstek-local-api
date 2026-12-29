@@ -42,6 +42,7 @@ async def test_each_battery_publishes_on_its_own_answer(full_hass, clock):
 async def test_silent_battery_abandoned_without_delaying_the_others(full_hass, clock):
     hass = full_hass
     await setup_entry(hass, THREE)
+    await clock.advance(360)  # first Bat.GetStatus of every battery
     silent = FakeClient.instances[1]
     silent.values["es"] = None  # no answer to ES.GetStatus
     FakeClient.instances[0].values["es"]["ongrid_power"] = 50
@@ -73,6 +74,7 @@ async def test_fixed_rate_start_to_start(full_hass, clock):
 async def test_due_time_skipped_while_previous_poll_runs(full_hass, clock, caplog):
     hass = full_hass
     await setup_entry(hass, {"devices": THREE["devices"][:1]})
+    await clock.advance(360)  # first Bat.GetStatus of every battery
     api = FakeClient.instances[0]
     battery = next(iter(hass.config_entries.async_entries(DOMAIN))).runtime_data \
         .coordinator.device_coordinators["bc2a33000001"]

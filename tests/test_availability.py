@@ -93,6 +93,7 @@ async def test_services_not_blocked_by_unreachability(full_hass, clock):
 async def test_system_available_while_one_battery_is_reachable(full_hass, clock):
     hass = full_hass
     await setup_entry(hass, THREE)
+    await clock.advance(360)  # first Bat.GetStatus of every battery
     soc = ("sensor", "bc2a33000001_bc2a33000002_bc2a33000003_system_average_soc")
     for api in FakeClient.instances:
         _silent(api)
@@ -157,6 +158,7 @@ async def test_breaker_open_entities_unavailable_on_time_then_back(full_hass, cl
     turn unavailable on time; the probe that gets an answer brings them back."""
     hass = full_hass
     await setup_entry(hass, ONE)
+    await clock.advance(360)  # first Bat.GetStatus of every battery
     api = FakeClient.instances[0]
     api.failures_before_unavailable = 1
     api.probe_interval = 1000

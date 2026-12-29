@@ -208,3 +208,55 @@ def test_counter_going_back(value, total):
         es = sanitizer.sanitize("es", {"total_grid_output_energy": reading}, now)
         system.update("total_grid_output_energy", "a", es["total_grid_output_energy"])
     assert system.total("total_grid_output_energy") == total
+
+
+def _reads(battery, since=0):
+    """Times of the Bat.GetStatus received after a time."""
+    return [t for t, method, _ in battery.frames if method == "Bat.GetStatus" and t > since]
+
+
+def test_restart_does_not_read_the_battery_status_again(tmp_path, monkeypatch):
+    """Values and their age kept across a restart; next read an hour after the last one."""
+    async def run(loop, hass, entry, batteries):
+        await asyncio.sleep(1800)
+        first = [_reads(battery)[0] for battery in batteries]
+        restarted = loop.time()
+        await hass.config_entries.async_reload(entry.entry_id)
+        assert [c.data["battery"]["bat_temp"] for c in coords(entry)] == [24] * 3
+        assert all(c.is_category_fresh("battery") and c.rated_capacity == 5120 for c in coords(entry))
+        await asyncio.sleep(3000)
+        for battery, before in zip(batteries, first):
+            reads = _reads(battery, restarted)
+            assert len(reads) == 1 and 3500 < reads[0] - before < 4100
+    scenario(tmp_path, monkeypatch, run, n=3)
+
+
+def test_batteries_do_not_read_their_status_together(tmp_path, monkeypatch):
+    """First start (nothing saved), then two days with restarts."""
+    async def run(loop, hass, entry, batteries):
+        start = loop.time()
+        await asyncio.sleep(400)
+        first = [_reads(battery)[0] - start for battery in batteries]
+        assert 50 < first[0] < 70 and 170 < first[1] < 190 and 290 < first[2] < 310
+        for hours in (5, 0.4, 17, 0.1, 9, 16):
+            await asyncio.sleep(hours * 3600)
+            await hass.config_entries.async_reload(entry.entry_id)
+        times = sorted(t for battery in batteries for t in _reads(battery))
+        assert len(times) >= 3 * 40
+        together = [b - a for a, b in zip(times, times[1:]) if b - a < 45]
+        assert len(together) <= len(times) // 10, (len(times), together)
+    scenario(tmp_path, monkeypatch, run, n=3)
+
+
+@pytest.mark.parametrize("saved", [
+    None, {}, {"read_at": "x", "values": {"bat_temp": 20}}, {"read_at": 1.0, "values": None},
+    {"read_at": 1.0, "values": {"bat_temp": 20}},
+])
+def test_unusable_saved_status_is_ignored(tmp_path, monkeypatch, saved):
+    async def run(loop, hass, entry, batteries):
+        await asyncio.sleep(100)
+        c = coords(entry)[0]
+        c.data.pop("battery")
+        c.restore_battery_status(saved, shift=0)
+        assert "battery" not in c.data
+    scenario(tmp_path, monkeypatch, run)
