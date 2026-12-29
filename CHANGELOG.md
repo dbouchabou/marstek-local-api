@@ -4,6 +4,12 @@ Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Ma
 version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
+## [Découpage des fonctions longues]
+
+- Sans changement de comportement : `_send_command_locked` (envoi d'une commande), `_read_categories`,
+  `_update_device_version` et `async_setup_services` sont découpées. Plus aucune fonction au-dessus de
+  10 branches, ce que les tests automatiques vérifient désormais.
+
 ## [Lot 4 — configuration, services et CI]
 
 ### Corrigé

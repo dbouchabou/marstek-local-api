@@ -33,4 +33,6 @@ jobs:
           cache-dependency-path: tests/requirements.txt
       - run: python -m pip install -r tests/requirements.txt
       - run: python -m pyflakes custom_components tests
+      # A function above 10 branches is to be split.
+      - run: python -m ruff check --select C901 custom_components
       - run: python -m pytest -q
