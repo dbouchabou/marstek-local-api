@@ -4,7 +4,7 @@ Intégration Home Assistant `marstek_local_api` (API locale UDP des batteries Ma
 version modifiée à partir de jaapp/ha-marstek-local-api 1.2.0.rc7.
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 
-## [1.3.2 — redémarrage sans relire `Bat.GetStatus`]
+## [1.3.2] — 31/12/2026 — redémarrage sans relire `Bat.GetStatus`
 
 ### Corrigé
 - Un redémarrage de Home Assistant ou un rechargement envoyait `Bat.GetStatus` à toutes les batteries en
@@ -16,7 +16,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Lectures horaires décalées d'une batterie à l'autre d'un intervalle de relevé, sans qu'aucune n'en
   attende une autre. `request_data_sync` lit toujours tout de suite.
 
-## [Remplacer une batterie]
+### Publication
+- `README.md`, `hacs.json` : l'intégration peut s'installer depuis ce dépôt par le Marketplace (ex-HACS).
+
+## [1.3.2, suite] — remplacer une batterie
 
 ### Ajouté
 - Options, « Remplacer une batterie » : on choisit la batterie remplacée, puis l'adresse de la nouvelle
@@ -40,13 +43,13 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Sans nom choisi, le nom par défaut suit les 4 derniers caractères de la nouvelle MAC ; les `entity_id`
   ne changent pas.
 
-## [Découpage des fonctions longues]
+## [1.3.2, suite] — découpage des fonctions longues
 
 - Sans changement de comportement : `_send_command_locked` (envoi d'une commande), `_read_categories`,
   `_update_device_version` et `async_setup_services` sont découpées. Plus aucune fonction au-dessus de
   10 branches, ce que les tests automatiques vérifient désormais.
 
-## [Lot 4 — configuration, services et CI]
+## [1.3.2, suite] — configuration, services et tests automatiques (lot 4)
 
 ### Corrigé
 - Une batterie déjà configurée (seule ou dans un système) est reconnue par sa MAC Bluetooth ou Wi-Fi,
@@ -71,10 +74,10 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/).
 - Tests du parcours de configuration et des options ; CI GitHub (pyflakes, pytest) sur Home Assistant
   2026.2.3 et 2026.12.2.
 
-## [1.3.1 — `Bat.GetStatus` une fois par heure]
+## [1.3.1] — 28/12/2026 — `Bat.GetStatus` une fois par heure
 
 ### Pourquoi
-Chez Olivier, le 28/12, `Bat.GetStatus` envoyée seule est suivie d'un silence d'environ 40 s 14 fois sur 53
+Sur l'installation suivie, le 28/12, `Bat.GetStatus` envoyée seule est suivie d'un silence d'environ 40 s 14 fois sur 53
 sur la Bureau et 8 fois sur 53 sur la Salon, contre moins de 1 % pour toutes les autres requêtes.
 
 ### Modifié
@@ -88,7 +91,7 @@ sur la Bureau et 8 fois sur 53 sur la Salon, contre moins de 1 % pour toutes les
   `Bat.GetStatus` est lue à la mi-intervalle suivante, pour savoir si la charge ou la décharge est
   interdite. Une fois par arrêt, et au plus toutes les 10 min.
 
-## [Lot 3 — charge réduite et anomalies restantes]
+## [1.3.0] — 28/12/2026 — charge réduite et anomalies restantes (lot 3)
 
 Spécification : `docs/lot3-charge-reduite.md`.
 
@@ -129,7 +132,7 @@ Spécification : `docs/lot3-charge-reduite.md`.
 - Suppression du fichier des compteurs avec l'entrée ; suppression possible d'un appareil qui n'est plus
   une batterie configurée ni le système.
 
-## [Lot 2 — en cours]
+## [Lot 2] — 22/12/2026
 
 Spécification : `docs/lot2-factorisation-parallelisme.md`.
 
@@ -253,7 +256,7 @@ Spécification : `docs/lot2-factorisation-parallelisme.md`.
   quand le mode est lu à chaque relevé, seulement si le prochain relevé de l'horloge de la batterie est
   dans plus de 20 s (`MODE_READ_BACK_MIN_DELAY`).
 - Coût : 24 lectures `ES.GetMode` de plus par heure et par batterie de firmware ≥ 150 (30 par heure au
-  lieu de 6 avec un relevé toutes les 120 s), soit 48 de plus chez Olivier (Bureau 151, Cellier 150).
+  lieu de 6 avec un relevé toutes les 120 s), soit 48 de plus sur l'installation suivie (Bureau 151, Cellier 150).
 
 ### Ajouté / modifié (fonction D — disponibilité)
 - Nouveau capteur binaire « Reachable » par batterie (`{mac}_reachable`, connectivité, catégorie

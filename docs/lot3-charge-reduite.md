@@ -1,6 +1,6 @@
 # Lot 3 — charge réduite et anomalies restantes
 
-## Constat (mesures chez Olivier, 22 au 26/12/2026)
+## Constat (mesures sur l'installation suivie, 22 au 26/12/2026)
 - Bureau (firmware 151) : 170 silences sur 192 commencent 5 à 25 s après le début d'un relevé. 77 retours non commandés en Auto sur 98 suivent un silence.
 - `ES.GetStatus` et `Bat.GetStatus` répondent toujours (0 échec sur 325) ; la requête envoyée après `Bat.GetStatus` échoue (`ES.GetMode` 32/340, `EM.GetStatus` 14/77). La batterie se bloque environ 40 s juste après `Bat.GetStatus`, ou à la deuxième requête d'une rafale : les mesures ne départagent pas les deux.
 - 26/12 : une batterie commandée en Passif −2 500 W déchargeait à 2 490 W pendant que « Operating mode » affichait encore Passif (mode lu toutes les 10 min en firmware 148).

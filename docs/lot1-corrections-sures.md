@@ -1,6 +1,6 @@
 # Lot 1 — corrections sûres (spécification)
 
-Base : `custom_components/marstek_local_api/` = copie exacte de ce qui tourne chez Olivier le 22/12/2026
+Base : `custom_components/marstek_local_api/` = copie exacte de ce qui tourne sur l'installation suivie le 22/12/2026
 (Home Assistant 2026.12.2, 3 × Venus E 3.0, firmwares 151 / 148 / 150, intervalle 120 s, `request_delay` 5 s).
 Numéros = liste `claude/marstek-local-api-ameliorations-2026-12-19.md`.
 
