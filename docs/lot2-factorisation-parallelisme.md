@@ -1,6 +1,6 @@
 # Lot 2 — factorisation et batteries indépendantes (spécification)
 
-Base : branche `dev` après fusion du lot 1 (`b35b73b`), code qui tourne chez Olivier depuis le 22/12/2026
+Base : branche `dev` après fusion du lot 1 (`b35b73b`), code qui tourne sur l'installation suivie depuis le 22/12/2026
 (Home Assistant 2026.12.2, 3 × Venus E 3.0, firmwares 151 Bureau / 148 Salon / 150 Cellier, intervalle 120 s,
 `request_delay` 5 s, `poll_mode` et `poll_em` actifs). Un contrôleur externe (S.I.M.B.A) appelle
 `marstek_local_api.set_passive_mode` jusqu'à chaque minute et appuie sur les boutons « Auto mode ».
